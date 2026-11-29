@@ -2269,48 +2269,103 @@ class System:
         with self.stage_configuration(aggregated=False) as conf:
             return digraph_from_units(conf.stages, conf.streams, **graph_attrs)
 
-    def _ascii_diagram(self, kind, file, display, title, facilities,
+    def _ascii_diagram(self, kind, file, format, display, title, facilities,
                        unit_label_length, stream_label_length):
         from biosteam.digraph.ascii import (
-            ascii_from_units, ascii_surface, ascii_minimal
+            ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color
         )
+        # 'ascii' or 'ascii-txt': text (printed or saved as txt); 'ascii-plt':
+        # matplotlib plot (shown or saved as png); 'ascii-png' or 'ascii-svg':
+        # matplotlib plot (shown or saved as png or svg)
+        output = format[len('ascii-'):] if format.startswith('ascii-') else 'txt'
+        if output == 'tx': output = 'txt'
+        if output not in ('txt', 'plt', 'png', 'svg'):
+            raise ValueError("ASCII diagram format must be one of the following: "
+                             "'ascii', 'ascii-txt', 'ascii-plt', 'ascii-png', or 'ascii-svg'")
         notfacility = lambda i: not isinstance(i, bst.Facility)
         lengths = dict(unit_label_length=unit_label_length,
-                       stream_label_length=stream_label_length)
+                       stream_label_length=stream_label_length,
+                       return_recycles=True)
         if kind == 0 or kind == 'cluster' or kind == 1 or kind == 'thorough':
             units = self.unit_path
             if not facilities: units = [i for i in units if notfacility(i)]
-            text = ascii_from_units(units, self.streams, title=title, **lengths)
+            text, recycles = ascii_from_units(units, self.streams, **lengths)
         elif kind == 2 or kind == 'surface':
             path = self._path
             if facilities: path = [*path, *self._facilities]
             else: path = [i for i in path if notfacility(i)]
-            text = ascii_surface(path, title=title, **lengths)
+            text, recycles = ascii_surface(path, **lengths)
         elif kind == 3 or kind == 'minimal':
             units = self.units
             if not facilities: units = [i for i in units if notfacility(i)]
-            text = ascii_minimal(self.ID, units, self.streams, title=title,
-                                 stream_label_length=stream_label_length)
+            text, recycles = ascii_minimal(self.ID, units, self.streams, **lengths)
         elif kind == 4 or kind == 'stage':
             with self.stage_configuration(aggregated=False) as conf:
-                text = ascii_from_units(conf.stages, conf.streams, title=title, **lengths)
+                text, recycles = ascii_from_units(conf.stages, conf.streams, **lengths)
         else:
             raise ValueError("kind must be one of the following: "
                              "0 or 'cluster', 1 or 'thorough', 2 or 'surface', "
                              "3 or 'minimal', 4 or 'stage'")
-        if file:
-            with open(file, 'w', encoding='utf-8') as f: f.write(text + '\n')
-        if display:
-            if not file: print(text)
+        if file and '.' not in os.path.basename(file):
+            file += '.' + ('png' if output == 'plt' else output)
+        if output == 'txt' and (file or not display):
+            text = text.replace('_', ' ') # Underscores are shown as spaces
+            if title: text = title + '\n\n' + text
+            if file:
+                with open(file, 'w', encoding='utf-8') as f: f.write(text + '\n')
+            else:
+                return text
         else:
-            return text
+            from matplotlib.colors import to_rgb, to_rgba, is_color_like
+            # Same colors as in graphviz diagrams (from preferences; recycle
+            # streams are red); the last color of gradients is used and
+            # colors matplotlib cannot read default to white on black in dark
+            # mode (dark background) and black on white otherwise
+            preferences = bst.preferences
+            def last(color): # Last color of gradients (e.g., '#fcfcfc:#e6e6e6')
+                return color.split(':')[-1] if isinstance(color, str) else color
+            background = last(preferences.background_color)
+            if not is_color_like(background): background = 'white'
+            r, g, b = to_rgb(background)
+            dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
+            default = 'white' if dark else 'black'
+            def preferred(name):
+                color = last(getattr(preferences, name))
+                return color if is_color_like(color) else default
+            def mixed(color): # Average of the colors of gradients
+                colors = [i.split(';')[0] for i in str(color).split(':')]
+                colors = [to_rgba(i) for i in colors if is_color_like(i)]
+                if colors: return tuple([sum(i) / len(colors) for i in zip(*colors)])
+            colors = dict(color=preferred('label_color'),
+                          stream_color=preferred('stream_color'),
+                          unit_label_color=preferred('unit_label_color'),
+                          unit_color=mixed(preferences.unit_color),
+                          recycles=recycles)
+            periphery = preferred('unit_periphery_color')
+            if kind != 0 and kind !='cluster':
+                colors['recycle_color'] = colors['stream_color']
+            if output == 'txt': # Printed with colors (underscores are shown as spaces)
+                print(ascii_color(text, bracket_color=periphery, background=background,
+                                  title=title, **colors))
+                return
+            import matplotlib.pyplot as plt
+            # Units are drawn as boxes (in place of brackets)
+            fig = ascii_plot(text, title, background=background,
+                             unit_periphery_color=periphery, **colors)
+            if file:
+                fig.savefig(file, bbox_inches='tight', facecolor=fig.get_facecolor(), dpi=fig.dpi)
+                plt.close(fig)
+            elif display:
+                plt.show()
+            else:
+                return fig
 
     def diagram(self, kind: Optional[int|str]=None, file: Optional[str]=None,
                 format: Optional[str]=None, display: Optional[bool]=True,
                 number: Optional[bool]=None, profile: Optional[bool]=None,
                 label: Optional[bool]=None, title: Optional[str]=None,
                 auxiliaries: Optional[bool]=None, facilities: Optional[bool]=True,
-                unit_label_length: Optional[int]=2, stream_label_length: Optional[int]=5,
+                unit_label_length: Optional[int]=10, stream_label_length: Optional[int]=8,
                 **graph_attrs):
         """
         Display a `Graphviz <https://pypi.org/project/graphviz/>`__ diagram of
@@ -2327,9 +2382,20 @@ class System:
         file : 
             File name to save diagram. 
         format:
-            File format (e.g. "png", "svg"). Defaults to 'png'. Use 'ascii'
-            for a plain-text diagram (printed, saved as text, or returned
-            as a string if `display` is False).
+            File format (e.g. "png", "svg"). Defaults to 'png'. ASCII
+            flowsheets (laid out as text, without graphviz) are given by:
+
+            * 'ascii' or 'ascii-txt': Text (printed with the same colors as
+              plots, saved as txt, or returned as a string if `display` is
+              False). Underscores in labels are shown as spaces (also in
+              plots).
+            * 'ascii-plt': Matplotlib plot of the text, with lines drawn from
+              unit to unit (shown, saved as png, or returned as a figure if
+              `display` is False). Colors are those of graphviz diagrams
+              (from preferences; recycle streams are red).
+            * 'ascii-png' or 'ascii-svg': Same as 'ascii-plt', but saved
+              as png or svg.
+
         display :
             Whether to display diagram in console or to return the graphviz
             object.
@@ -2343,18 +2409,19 @@ class System:
         auxiliaries:
             Whether to include auxiliary units.
         unit_label_length :
-            Maximum length of unit labels (only for ASCII diagrams); units are
-            labeled by the first characters of their ID in capitals.
+            Maximum number of letters in unit labels (only for ASCII diagrams).
         stream_label_length :
             Maximum number of letters in feed and product labels (only for
-            ASCII diagrams); streams are labeled by the first letters of their
-            ID followed by any digits.
+            ASCII diagrams). Units and streams are labeled by the first
+            letters of their ID followed by any digits in their ID; repeated
+            labels are distinguished with numbers.
         
         """
         self._load_configuration()
         if kind is None: kind = 1
-        if (format or bst.preferences.graphviz_format) == 'ascii':
-            return self._ascii_diagram(kind, file, display, title, facilities,
+        ascii_format = format or bst.preferences.graphviz_format
+        if isinstance(ascii_format, str) and (ascii_format == 'ascii' or ascii_format.startswith('ascii-')):
+            return self._ascii_diagram(kind, file, ascii_format, display, title, facilities,
                                        unit_label_length, stream_label_length)
         if title is None: title = ''
         graph_attrs['label'] = title
@@ -2396,7 +2463,13 @@ class System:
                     [size_key(self.units)]
                     [preferences.tooltips_full_results]
                 )
-                finalize_digraph(f, file, format, height)
+                # If graphviz fails, plot an ASCII flowsheet instead
+                graphviz_format = preferences.graphviz_format
+                fallback = lambda: self._ascii_diagram(
+                    kind, file, 'ascii-' + graphviz_format if graphviz_format in ('png', 'svg') else 'ascii-plt',
+                    display, title, facilities, unit_label_length, stream_label_length
+                )
+                finalize_digraph(f, file, format, height, fallback)
             else:
                 return f
 

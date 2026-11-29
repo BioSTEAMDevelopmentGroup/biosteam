@@ -10,16 +10,19 @@ Tests for the layout of ASCII flowsheets (`System.diagram(format='ascii')`).
 
 Tests are in order of increasing complexity. Each test covers one new feature;
 later tests only combine features already tested. Flowsheets are given as
-nodes and edges, so biosteam is not loaded.
+nodes and edges, so biosteam is not loaded. When this module is run, each
+flowsheet is also plotted with matplotlib.
 
 """
 import os
+import sys
 import importlib.util
 
 path = os.path.join(os.path.dirname(__file__), os.pardir, 'biosteam', 'digraph', 'ascii.py')
 spec = importlib.util.spec_from_file_location('ascii_flowsheet', path)
 ascii_flowsheet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ascii_flowsheet)
+PLOT = False # Whether to plot each flowsheet with matplotlib (True when this module is run)
 
 def assert_flowsheet(nodes, edges, expected):
     """
@@ -27,9 +30,9 @@ def assert_flowsheet(nodes, edges, expected):
     order) and edges (source, source index, label, sink index, sink; None for
     feeds and products) is as expected.
     """
-    labels = [i[:2].upper() for i in nodes]
-    assert len(set(labels)) == len(labels), 'each unit must have a different label'
-    actual = ascii_flowsheet.ascii_flowsheet(list(zip(nodes, labels)), edges)
+    assert len(set(nodes)) == len(nodes), 'each unit must have a different name'
+    actual = ascii_flowsheet.ascii_flowsheet([(i, i) for i in nodes], edges)
+    if PLOT: ascii_flowsheet.ascii_plot(actual, title=sys._getframe(1).f_code.co_name)
     expected = expected.strip('\n')
     assert actual == expected, f"\nactual:\n{actual}\n\nexpected:\n{expected}"
 
@@ -40,22 +43,36 @@ def test_single_unit():
         ('P1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[P1]->produ
+feed->[P1]->product
 """)
 
 def test_stream_labels():
-    """Feeds and products are labeled by the first 5 letters of their ID followed by any digits; repeated labels are numbered."""
-    nodes = ['M1']
+    """Feeds and products are labeled by the first letters of their ID (up to 8 by default) followed by any digits; repeated labels are numbered. Full names are restored where they fit (labels at the edge of the diagram grow past it)."""
+    nodes = ['M1', 'M2']
     edges = [
         (None, 0, 'sugarcane_juice', 0, 'M1'),
-        (None, 0, 'water2', 1, 'M1'),
-        ('M1', 0, 'cooling_water', 0, None),
-        ('M1', 1, 'cooling_tower', 0, None),
+        ('M1', 0, '', 0, 'M2'),
+        ('M1', 1, 'cooling_water_in', 0, None),
+        ('M2', 1, 'cooling_water_out', 0, None),
+        ('M2', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
- sugar-+>[M1]+->cooli1
-       |     |
-water2-+     +->cooli2
+sugarcane_juice->[M1]------>[M2]->product
+                  |          |
+                  v          v
+                  coolingw1  cooling_water_out
+""")
+
+def test_unit_labels():
+    """Units are labeled like streams (up to 10 letters by default)."""
+    nodes = ['flash_tank_vessel_a', 'flash_tank_vessel_b']
+    edges = [
+        (None, 0, 'feed', 0, 'flash_tank_vessel_a'),
+        ('flash_tank_vessel_a', 0, '', 0, 'flash_tank_vessel_b'),
+        ('flash_tank_vessel_b', 0, 'product', 0, None),
+    ]
+    assert_flowsheet(nodes, edges, """
+feed->[flashtankv1]->[flashtankv2]->product
 """)
 
 def test_units_in_series():
@@ -67,11 +84,11 @@ def test_units_in_series():
         ('P3', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[P1]->[P2]->[P3]->produ
+feed->[P1]->[P2]->[P3]->product
 """)
 
 def test_multiple_feeds():
-    """Feeds to the same unit merge through a manifold."""
+    """Feeds enter the left side, then the bottom and top of the unit (at its first letter)."""
     nodes = ['M1']
     edges = [
         (None, 0, 'feed1', 0, 'M1'),
@@ -80,15 +97,17 @@ def test_multiple_feeds():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1-+
-      |
-feed2-+>[M1]->produ
-      |
-feed3-+
+    feed3
+        |
+        v
+feed1->[M1]->product
+        ^
+        |
+    feed2
 """)
 
 def test_two_feeds():
-    """Junctions are never next to each other."""
+    """A second feed enters the bottom of the unit."""
     nodes = ['M1']
     edges = [
         (None, 0, 'feed1', 0, 'M1'),
@@ -96,13 +115,14 @@ def test_two_feeds():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1-+>[M1]->produ
-      |
-feed2-+
+feed1->[M1]->product
+        ^
+        |
+    feed2
 """)
 
 def test_multiple_products():
-    """Products from the same unit split through a manifold."""
+    """Products leave the right side, then the bottom and top of the unit (at its first letter)."""
     nodes = ['S1']
     edges = [
         (None, 0, 'feed', 0, 'S1'),
@@ -110,9 +130,50 @@ def test_multiple_products():
         ('S1', 1, 'product2', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[S1]+->produ1
+feed->[S1]->product1
+       |
+       v
+       product2
+""")
+
+def test_too_many_feeds():
+    """Feeds merge through a manifold when they do not fit on the unit."""
+    nodes = ['M1']
+    edges = [
+        (None, 0, 'feed1', 0, 'M1'),
+        (None, 0, 'feed2', 1, 'M1'),
+        (None, 0, 'feed3', 2, 'M1'),
+        (None, 0, 'feed4', 3, 'M1'),
+        ('M1', 0, 'product', 0, None),
+    ]
+    assert_flowsheet(nodes, edges, """
+feed1-+
+      |
+feed2-+>[M1]->product
+      |
+feed3-+
+      |
+feed4-+
+""")
+
+def test_too_many_products():
+    """Products split through a manifold when they do not fit on the unit."""
+    nodes = ['S1']
+    edges = [
+        (None, 0, 'feed', 0, 'S1'),
+        ('S1', 0, 'product1', 0, None),
+        ('S1', 1, 'product2', 0, None),
+        ('S1', 2, 'product3', 0, None),
+        ('S1', 3, 'product4', 0, None),
+    ]
+    assert_flowsheet(nodes, edges, """
+feed->[S1]+->product1
           |
-          +->produ2
+          +->product2
+          |
+          +->product3
+          |
+          +->product4
 """)
 
 def test_unconnected_sections():
@@ -126,9 +187,9 @@ def test_unconnected_sections():
         ('P3', 0, 'product2', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed2->[P2]->[P3]->produ2
+feed2->[P2]->[P3]->product2
 
-feed1->[P1]->produ1
+feed1->[P1]->product1
 """)
 
 def test_feed_to_downstream_unit():
@@ -141,7 +202,7 @@ def test_feed_to_downstream_unit():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1->[P1]->[M1]->produ
+feed1->[P1]->[M1]->product
               ^
               |
           feed2
@@ -158,13 +219,14 @@ def test_split_to_two_units():
         ('P2', 0, 'product2', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[S1]+->[P1]->produ1
-          |
-          -->[P2]->produ2
+feed->[S1]->[P1]->product1
+       |
+       v
+      [P2]->product2
 """)
 
 def test_merge_from_two_units():
-    """Inlets from units merge at a junction before the arrow."""
+    """Units off the main line with one outlet go straight up or down into the unit they feed."""
     nodes = ['P1', 'P2', 'M1']
     edges = [
         (None, 0, 'feed1', 0, 'P1'),
@@ -174,9 +236,10 @@ def test_merge_from_two_units():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1->[P1]-+>[M1]->produ
-            |
-feed2->[P2]--
+feed1->[P1]->[M1]->product
+              ^
+              |
+      feed2->[P2]
 """)
 
 def test_parallel_streams():
@@ -189,11 +252,11 @@ def test_parallel_streams():
         ('B1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[A1]->[B1]->produ
+feed->[A1]->[B1]->product
 """)
 
 def test_manifolds_in_same_column():
-    """Manifolds of units in the same column do not share a bus."""
+    """Combines: multiple products, split to two units, feeds to downstream unit."""
     nodes = ['X1', 'Y1', 'M1']
     edges = [
         (None, 0, 'feed1', 0, 'X1'),
@@ -205,17 +268,17 @@ def test_manifolds_in_same_column():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-           +->produ2
-           |
-feed2->[Y1]+--
-             |
-feed1->[X1]+-+>[M1]->produ
-           |
-           +->produ1
+      feed2->[Y1]->product2
+              |
+              v
+feed1->[X1]->[M1]->product
+        |
+        v
+        product1
 """)
 
 def test_manifold_beside_label():
-    """Manifold buses pass beside (not through) the labels of other units."""
+    """Combines: multiple products, split to two units (lines keep clear of labels)."""
     nodes = ['S1', 'F1', 'H1', 'G1', 'P1']
     edges = [
         (None, 0, 'feed', 0, 'S1'),
@@ -229,14 +292,17 @@ def test_manifold_beside_label():
         ('P1', 0, 'side', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[S1]+---->[F1]+->[H1]->[G1]+->fines
-          |         |            |
-          +->fiber  |            +->produ
-                    -->[P1]->side
+            [P1]->side
+             ^
+             |
+feed->[S1]->[F1]->[H1]->[G1]->fines
+       |                 |
+       v                 v
+       fiber_fines       product
 """)
 
 def test_bypass_over_manifold():
-    """Branches that skip units go above; products go below."""
+    """Combines: multiple products, split to two units (a stream that skips units)."""
     nodes = ['B1', 'C1', 'D1']
     edges = [
         (None, 0, 'feed', 0, 'B1'),
@@ -248,13 +314,15 @@ def test_bypass_over_manifold():
         ('D1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-          ----------
-          |        |
-feed->[B1]+->[C1]+-+>[D1]->produ
-                 |
-                 +->p1
-                 |
-                 +->p2
+             p2
+             ^
+             |
+feed->[B1]->[C1]->[D1]->product
+       |     |     ^
+       |     v     |
+       |     p1    |
+       |           |
+       -------------
 """)
 
 def test_products_on_separate_rows():
@@ -269,11 +337,12 @@ def test_products_on_separate_rows():
         ('P1', 0, 'side', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed->[X1]+->[G1]+->produ
-          |      |
-          |      +->waste
-          |
-          -->[P1]->side
+feed->[X1]->[G1]->product
+       |     |
+       |     v
+       |     waste
+       v
+      [P1]->side
 """)
 
 def test_feeds_on_separate_rows():
@@ -288,11 +357,12 @@ def test_feeds_on_separate_rows():
         ('P1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1-+>[M1]-+>[P1]->produ
-      |      |
-feed2-+      |
-             |
- water->[M2]--
+feed1->[M1]->[P1]->product
+        ^     ^
+        |     |
+    feed2     |
+              |
+      water->[M2]
 """)
 
 def test_simple_recycle():
@@ -308,7 +378,7 @@ def test_simple_recycle():
        -------
        |     |
        v     |
-feed->[M1]->[S1]->produ
+feed->[M1]->[S1]->product
 """)
 
 def test_recycle_through_unit():
@@ -325,7 +395,7 @@ def test_recycle_through_unit():
        -----[H1]
        |     ^
        v     |
-feed->[M1]->[S1]->produ
+feed->[M1]->[S1]->product
 """)
 
 def test_recycle_through_many_units():
@@ -347,7 +417,7 @@ def test_recycle_through_many_units():
        |    [H1]
        |     ^
        v     |
-feed->[M1]->[S1]->produ
+feed->[M1]->[S1]->product
 """)
 
 def test_overlapping_recycles():
@@ -368,7 +438,7 @@ def test_overlapping_recycles():
        |     ------|------
        |     |     |     |
        v     v     |     |
-feed->[A1]->[B1]->[C1]->[D1]->produ
+feed->[A1]->[B1]->[C1]->[D1]->product
 """)
 
 def test_section_in_empty_space():
@@ -381,14 +451,14 @@ def test_section_in_empty_space():
         ('S1', 1, '', 1, 'M1'),
     ]
     assert_flowsheet(nodes, edges, """
-[HX]   -------
+       -------     [HX]
        |     |
        v     |
-feed->[M1]->[S1]->produ
+feed->[M1]->[S1]->product
 """)
 
 def test_manifold_into_unit_above():
-    """Combines: split to two units, simple recycle (the bus goes straight up into units above)."""
+    """Combines: split to two units, simple recycle."""
     nodes = ['M1', 'C1', 'S1', 'B1']
     edges = [
         (None, 0, 'feed', 0, 'M1'),
@@ -400,11 +470,31 @@ def test_manifold_into_unit_above():
         ('S1', 1, '', 1, 'M1'),
     ]
     assert_flowsheet(nodes, edges, """
-       ----------------------
-       |       [B1]->waste  |
-       |        ^   ---------
-       v        |   |
-feed->[M1]->[C1]+->[S1]->produ
+       -------------
+       |           |
+       v           |
+feed->[M1]->[C1]->[S1]->product
+             |
+             v
+            [B1]->waste
+""")
+
+def test_manifold_into_unit_below():
+    """Combines: split to two units, feed to downstream unit (the bus goes straight down into units below whose left side has a feed)."""
+    nodes = ['C1', 'S2', 'C2']
+    edges = [
+        (None, 0, 'feed', 0, 'C1'),
+        ('C1', 0, '', 0, 'S2'),
+        ('C1', 1, '', 0, 'C2'),
+        ('S2', 0, 'product', 0, None),
+        (None, 0, 'wash', 1, 'C2'),
+        ('C2', 0, 'cake', 0, None),
+    ]
+    assert_flowsheet(nodes, edges, """
+feed->[C1]->[S2]->product
+       |
+       v
+wash->[C2]->cake
 """)
 
 # %% Combined features (each already tested)
@@ -424,7 +514,7 @@ def test_recycle_to_same_unit():
        v  |
 feed->[ST]+->vapor
           |
-          +->liqui
+          +->liquid
 """)
 
 def test_recycle_through_unit_with_side_feed():
@@ -443,7 +533,7 @@ def test_recycle_through_unit_with_side_feed():
        -----------[H1]
        |           ^
        v           |
-feed->[S1]->[M1]->[O1]->produ
+feed->[S1]->[M1]->[O1]->product
              ^
              |
          feed2
@@ -463,12 +553,13 @@ def test_two_recycle_loops():
         ('H1', 0, '', 1, 'M1'),
     ]
     assert_flowsheet(nodes, edges, """
+             -------------
+             |           |
+             v           |
+feed->[M1]->[M2]->[S1]->[S2]->product
+       ^           |
+       |           v
        -----------[H1]
-       |           ^
-       |     ------|------
-       |     |     |     |
-       v     v     |     |
-feed->[M1]->[M2]->[S1]->[S2]->produ
 """)
 
 def test_long_recycle_loop_with_inner_recycle():
@@ -493,96 +584,97 @@ def test_long_recycle_loop_with_inner_recycle():
         ('C1', 0, '', 1, 'S1'),
     ]
     assert_flowsheet(nodes, edges, """
-      [B1]<-[H1]<-[F1]
-       |           ^
-       v     ------|------
-      [C1]   |    [A1]   |
-       |     |     ^     |
-       v     v     |     |
-feed->[S1]->[M1]->[O1]->[R1]->[X1]->[G1]->produ
-             ^
-             |
-         feed2
+              -------------
+              |           |
+              v           |
+feed->[S1]-->[M1]->[O1]->[R1]->[X1]->[G1]->product
+       ^      ^     |
+       |      |     v
+       |  feed2    [A1]
+      [C1]          |
+       ^            |
+       |            v
+      [B1]<-[H1]<--[F1]
 """)
 
 def test_sugarcane_biorefinery():
     """Combines all features: the structure of the sugarcane-to-ethanol biorefinery
     in biorefineries.sugarcane (biosteam is not loaded)."""
-    nodes = ['U1', 'U2', 'U3', 'U4', 'S1', 'M1', 'T1', 'H1', 'T2', 'P1', 'T3', 'T4', 'P2', 'M2', 'H2', 'T5', 'C1', 'C2', 'P3', 'S2', 'F1', 'P4', 'M3', 'H3', 'R1', 'T6', 'C3', 'S3', 'D1', 'M4', 'P5', 'H4', 'D2', 'P6', 'M5', 'D3', 'H5', 'U5', 'H6', 'T7', 'P7', 'T8', 'P8', 'M6', 'T9', 'P9', 'M7', 'U6', 'M8', 'HXN', 'CWP', 'CT', 'BT', 'PWC']
+    nodes = ['U101', 'U102', 'U103', 'U201', 'S201', 'M201', 'T202', 'H201', 'T203', 'P201', 'T204', 'T205', 'P202', 'M202', 'H202', 'T206', 'C201', 'C202', 'P203', 'S202', 'F301', 'P306', 'M301', 'H301', 'R301', 'T301', 'C301', 'S302', 'D301', 'M302', 'P301', 'H302', 'D302', 'P302', 'M303', 'D303', 'H303', 'U301', 'H304', 'T302', 'P304', 'T303', 'P305', 'M304', 'T304', 'P303', 'M305', 'U202', 'M401', 'HXN', 'CWP', 'CT', 'BT', 'PWC']
     edges = [
-        (None, None, 'sugarcane', 0, 'U1'),
-        ('U1', 0, 's1', 0, 'U2'),
-        ('U2', 0, 's2', 0, 'U3'),
-        ('U2', 1, 's3', None, None),
-        ('U3', 0, 'stream_1', 0, 'U4'),
-        ('M1', 0, 's4', 1, 'U4'),
-        ('U4', 0, 's5', 0, 'U6'),
-        ('U4', 1, 's6', 0, 'S1'),
-        ('S1', 0, 's8', 0, 'T1'),
-        ('S1', 1, 's7', 0, 'M1'),
-        (None, None, 'imbibition_water', 1, 'M1'),
-        ('T1', 0, 'stream', 0, 'H1'),
-        ('H1', 0, 's9', 0, 'T2'),
-        (None, None, 'H3PO4', 1, 'T2'),
-        ('T2', 0, 's10', 0, 'P1'),
-        ('P1', 0, 's11', 0, 'T4'),
-        (None, None, 'lime', 0, 'T3'),
-        ('T3', 0, 's12', 1, 'T4'),
-        ('T4', 0, 's13', 0, 'P2'),
-        ('P2', 0, 's14', 0, 'M2'),
-        ('P3', 0, 's15', 1, 'M2'),
-        ('M2', 0, 's16', 0, 'H2'),
-        ('H2', 0, 's17', 0, 'T5'),
-        (None, None, 'polymer', 1, 'T5'),
-        ('T5', 0, 's18', 0, 'C1'),
-        ('C1', 0, 'stream_2', 0, 'S2'),
-        ('C1', 1, 's19', 0, 'C2'),
-        (None, None, 'rvf_wash_water', 1, 'C2'),
-        ('C2', 0, 'filter_cake', None, None),
-        ('C2', 1, 's20', 0, 'P3'),
-        ('S2', 0, 'juice', 0, 'F1'),
-        ('S2', 1, 'fiber_fines', None, None),
-        ('F1', 0, 's21', 0, 'P4'),
-        ('F1', 1, 'evaporator_condensate', 1, 'M7'),
-        ('P4', 0, 's22', 0, 'M3'),
-        (None, None, 'dilution_water', 1, 'M3'),
-        ('M3', 0, 's23', 0, 'H3'),
-        ('H3', 0, 's24', 0, 'R1'),
-        ('S3', 0, 's29', 1, 'R1'),
-        ('R1', 0, 'CO2', 1, 'D1'),
-        ('R1', 1, 's25', 0, 'T6'),
-        ('T6', 0, 's26', 0, 'C3'),
-        ('C3', 0, 's27', 0, 'S3'),
-        ('C3', 1, 's28', 0, 'M4'),
-        ('S3', 1, 'yeast', None, None),
-        (None, None, 'stripping_water', 0, 'D1'),
-        ('D1', 0, 'vent', None, None),
-        ('D1', 1, 's30', 1, 'M4'),
-        ('M4', 0, 'beer', 0, 'P5'),
-        ('P5', 0, 's31', 0, 'H4'),
-        ('P6', 0, 's33', 1, 'H4'),
-        ('H4', 0, 's34', 0, 'D2'),
-        ('H4', 1, 'vinasse', None, None),
-        ('D2', 0, 'distilled_beer', 0, 'M5'),
-        ('D2', 1, 's32', 0, 'P6'),
-        ('U5', 0, 's39', 1, 'M5'),
-        ('M5', 0, 's35', 0, 'D3'),
-        ('D3', 0, 's36', 0, 'H5'),
-        ('D3', 1, 's37', 0, 'P9'),
-        ('H5', 0, 's38', 0, 'U5'),
-        ('U5', 1, 's40', 0, 'H6'),
-        ('H6', 0, 's41', 0, 'T7'),
-        ('T7', 0, 's42', 0, 'P7'),
-        ('P7', 0, 's43', 1, 'M6'),
-        (None, None, 'denaturant', 0, 'T8'),
-        ('T8', 0, 's44', 0, 'P8'),
-        ('P8', 0, 's45', 0, 'M6'),
-        ('M6', 0, 's46', 0, 'T9'),
-        ('T9', 0, 'ethanol', None, None),
-        ('P9', 0, 'recycle_process_water', 0, 'M7'),
-        ('M7', 0, 's47', 2, 'PWC'),
-        ('U6', 0, 'bagasse', 0, 'M8'),
-        ('M8', 0, 's48', 0, 'BT'),
+        (None, None, 'sugarcane', 0, 'U101'),
+        ('U101', 0, 's1', 0, 'U102'),
+        ('U102', 0, 's2', 0, 'U103'),
+        ('U102', 1, 's3', None, None),
+        ('U103', 0, 'stream_1', 0, 'U201'),
+        ('M201', 0, 's4', 1, 'U201'),
+        ('U201', 0, 's5', 0, 'U202'),
+        ('U201', 1, 's6', 0, 'S201'),
+        ('S201', 0, 's8', 0, 'T202'),
+        ('S201', 1, 's7', 0, 'M201'),
+        (None, None, 'imbibition_water', 1, 'M201'),
+        ('T202', 0, 'stream', 0, 'H201'),
+        ('H201', 0, 's9', 0, 'T203'),
+        (None, None, 'H3PO4', 1, 'T203'),
+        ('T203', 0, 's10', 0, 'P201'),
+        ('P201', 0, 's11', 0, 'T205'),
+        (None, None, 'lime', 0, 'T204'),
+        ('T204', 0, 's12', 1, 'T205'),
+        ('T205', 0, 's13', 0, 'P202'),
+        ('P202', 0, 's14', 0, 'M202'),
+        ('P203', 0, 's15', 1, 'M202'),
+        ('M202', 0, 's16', 0, 'H202'),
+        ('H202', 0, 's17', 0, 'T206'),
+        (None, None, 'polymer', 1, 'T206'),
+        ('T206', 0, 's18', 0, 'C201'),
+        ('C201', 0, 'stream_2', 0, 'S202'),
+        ('C201', 1, 's19', 0, 'C202'),
+        (None, None, 'rvf_wash_water', 1, 'C202'),
+        ('C202', 0, 'filter_cake', None, None),
+        ('C202', 1, 's20', 0, 'P203'),
+        ('S202', 0, 'juice', 0, 'F301'),
+        ('S202', 1, 'fiber_fines', None, None),
+        ('F301', 0, 's21', 0, 'P306'),
+        ('F301', 1, 'evaporator_condensate', 1, 'M305'),
+        ('P306', 0, 's22', 0, 'M301'),
+        (None, None, 'dilution_water', 1, 'M301'),
+        ('M301', 0, 's23', 0, 'H301'),
+        ('H301', 0, 's24', 0, 'R301'),
+        ('S302', 0, 's29', 1, 'R301'),
+        ('R301', 0, 'CO2', 1, 'D301'),
+        ('R301', 1, 's25', 0, 'T301'),
+        ('T301', 0, 's26', 0, 'C301'),
+        ('C301', 0, 's27', 0, 'S302'),
+        ('C301', 1, 's28', 0, 'M302'),
+        ('S302', 1, 'yeast', None, None),
+        (None, None, 'stripping_water', 0, 'D301'),
+        ('D301', 0, 'vent', None, None),
+        ('D301', 1, 's30', 1, 'M302'),
+        ('M302', 0, 'beer', 0, 'P301'),
+        ('P301', 0, 's31', 0, 'H302'),
+        ('P302', 0, 's33', 1, 'H302'),
+        ('H302', 0, 's34', 0, 'D302'),
+        ('H302', 1, 'vinasse', None, None),
+        ('D302', 0, 'distilled_beer', 0, 'M303'),
+        ('D302', 1, 's32', 0, 'P302'),
+        ('U301', 0, 's39', 1, 'M303'),
+        ('M303', 0, 's35', 0, 'D303'),
+        ('D303', 0, 's36', 0, 'H303'),
+        ('D303', 1, 's37', 0, 'P303'),
+        ('H303', 0, 's38', 0, 'U301'),
+        ('U301', 1, 's40', 0, 'H304'),
+        ('H304', 0, 's41', 0, 'T302'),
+        ('T302', 0, 's42', 0, 'P304'),
+        ('P304', 0, 's43', 1, 'M304'),
+        (None, None, 'denaturant', 0, 'T303'),
+        ('T303', 0, 's44', 0, 'P305'),
+        ('P305', 0, 's45', 0, 'M304'),
+        ('M304', 0, 's46', 0, 'T304'),
+        ('T304', 0, 'ethanol', None, None),
+        ('P303', 0, 'recycle_process_water', 0, 'M305'),
+        ('M305', 0, 's47', 2, 'PWC'),
+        ('U202', 0, 'bagasse', 0, 'M401'),
+        ('M401', 0, 's48', 0, 'BT'),
         (None, None, 'cooling_tower_makeup_water', 0, 'CT'),
         (None, None, 'cooling_tower_chemicals', 1, 'CT'),
         ('CT', 0, 'cooling_tower_blowdown', None, None),
@@ -604,39 +696,166 @@ def test_sugarcane_biorefinery():
         ('PWC', 2, 's56', None, None),
     ]
     assert_flowsheet(nodes, edges, """
-                              imbib    [HX] [CW] cooli1-+>[CT]+->cooli3
-                                  |                     |     |                                                                          -----------------
-                                  v              cooli2-+     +->cooli4                                                                  |               |
-                           ------[M1]                                                                                                    |              [S3]->yeast       ------[P6]   --------------------     denat->[T8]->[P8]-
-                           |      ^                lime->[T3]--                                                                          |               ^                |      ^     |                  |                      |
-                           v      |                           |                                                                          v               |                v      |     v                  |                      |
-sugar->[U1]->[U2]+->[U3]->[U4]+->[S1]->[T1]->[H1]->[T2]->[P1]-+>[T4]->[P2]->[M2]->[H2]->[T5]->[C1]+->[S2]+---->[F1]+->[P4]->[M3]->[H3]->[R1]+->[T6]->[C3]+-+>[M4]->[P5]->[H4]+->[D2]->[M5]->[D3]+->[H5]->[U5]->[H6]->[T7]->[P7]--+>[M6]->[T9]->ethan
-                 |            |                     ^                        ^           ^        |      |         |         ^              |              |                 |                  |
-                 +->s3        |                     |                        |           |        -----  +->fiber  ----      |              --------       |                 +->vinas           -->[P9]-+>[M7]->[PW]+->s54
-                              |                 HPO34                        |       polym            |               |  dilut                     |       |                                            |        ^  |
-                              -->[U6]->[M8]->[BT]+->emiss                    |                        |               |                            v       |                                            |        |  +->s55
-                                              ^  |                           |                        v               |                    strip->[D1]+-----                                            |    s52-+  |
-                                              |  +->rejec                    |                rvfwa->[C2]->filte      |                               |                                                 |        |  +->s56
-                                          s49-+  |                           |                        |               |                               +->vent                                           |  makeu-+
-                                              |  +->ashdi                    |                        v               -----------------------------------------------------------------------------------        |
-                                        boile-+                              ------------------------[P3]                                                                                                    s53-+
-                                              |
-                                        natur-+
-                                              |
-                                          s50-+
-                                              |
-                                          s51-+
-                                              |
-                                             -+
+                             imbibition_water                                                       -----------------------[P203]
+                                            |                                                       |                       ^
+                                            v                                                       |                       |
+                                    -------[M201]                                                   |      rvf_wash_water->[C202]->filter_cake                                ---------------[S302]->yeast            -------[P302]   -------------------------
+                                    |       ^                                                       |                       ^                                                 |               ^                       |       ^       |                       |
+                                    v       |                                                       v                       |                                                 v               |                       v       |       v                       |
+sugarcane->[U101]->[U102]->[U103]->[U201]->[S201]->[T202]->[H201]->[T203]->[P201]->[T205]->[P202]->[M202]->[H202]->[T206]->[C201]->[S202]--->[F301]->[P306]->[M301]->[H301]->[R301]->[T301]->[C301]->[M302]->[P301]->[H302]->[D302]->[M303]->[D303]->[H303]->[U301]->[H304]->[T302]->[P304]->[M304]->[T304]->ethanol
+                    |               |                               ^               ^                               ^               |         |               ^               |                       ^               |                       |                                               ^
+                    v               |                               |               |                               |               v         |               |               v                       |               v                    ---|--------                                       |
+                    s3              |                           H3PO4        lime->[T204]                     polymer               fiberfin  |  dilution_water    strippin->[D301]->vent             |               vinasse              |  |       |                  denaturant->[T303]->[P305]
+                                    v                                                                                                         |                               |                       |                                    |  v       v
+                                   [U202]->[M401]->[BT]+->emissions                                                                           |                               -------------------------                                    | [P303]->[M305]->[PWC]+->s54
+                                                    ^  |                                                                                      |                                                                                            |                  ^   |
+                                                    |  +->rejected_water_and_blowdown                                                         ----------------------------------------------------------------------------------------------                  |   +->s55
+                                                s49-+  |                                                                                                                                                                                                  s52-+   |
+                                                    |  +->ash_disposal                                                                                                                                                                                        |   +->s56
+                                boiler_makeup_water-+                                                                                                                                                                                         makeup_RO_water-+
+                                                    |                                                                                                                                                                                                         |
+                                        natural_gas-+                                                                  cooling_tower_evaporation                                                                                                          s53-+
+                                                    |                                                                  ^
+                                                s50-+                                                                  |
+                                                    |                                         [HXN]  [CWP] coolingt1->[CT]->cooling_tower_blowdown
+                                                s51-+                                                                  ^
+                                                    |                                                                  |
+                                                   -+                                            cooling_tower_chemicals
 """)
 
+# %% Plots
+
+def test_plot():
+    """
+    Flowsheets are plotted with matplotlib: units (in brackets) and feeds and
+    products are drawn as text, and lines from unit to unit (lines go straight
+    through crossings and end at junctions, arrowheads, units, and labels).
+    Where lines cross, the horizontal line hops over the vertical one.
+    Underscores in labels are drawn as spaces. Recycle streams (going back
+    to upstream units) are drawn in red, and the brackets of units can have
+    another color (the same colors are used for text in terminals).
+    """
+    def shapes(text):
+        units, labels, lines, junctions = ascii_flowsheet.ascii_shapes(text)
+        r = lambda x: round(x, 2)
+        return ([(label, *map(r, box)) for label, *box in units],
+                [(label, r(x), r(y)) for label, x, y in labels],
+                [([(r(x), r(y)) for x, y in points], arrowhead) for points, arrowhead, _ in lines],
+                [(r(x), r(y)) for x, y in junctions])
+    recycle = (
+        "       -------\n"
+        "       |     |\n"
+        "       v     |\n"
+        "feed->[M1]->[S1]->product"
+    )
+    assert shapes(recycle) == (
+        [('M1', 6.15, 9.85, 2.8, 4.2), ('S1', 12.15, 15.85, 2.8, 4.2)],
+        [('feed', 2.0, 3.5), ('product', 21.5, 3.5)],
+        [([(13.5, 2.8), (13.5, 0.5), (7.5, 0.5), (7.5, 2.8)], True),
+         ([(4.15, 3.5), (6.15, 3.5)], True),
+         ([(9.85, 3.5), (12.15, 3.5)], True),
+         ([(15.85, 3.5), (17.85, 3.5)], True)],
+        [],
+    )
+    manifold = (
+        "feed->[M1]+->product1\n"
+        "          |\n"
+        "          +->product2"
+    )
+    assert shapes(manifold) == (
+        [('M1', 6.15, 9.85, -0.2, 1.2)],
+        [('feed', 2.0, 0.5), ('product1', 17.0, 0.5), ('product2', 17.0, 2.5)],
+        [([(4.15, 0.5), (6.15, 0.5)], True),
+         ([(10.5, 0.5), (12.85, 0.5)], True),
+         ([(10.5, 0.5), (10.5, 2.5), (12.85, 2.5)], True),
+         ([(10.5, 0.5), (9.85, 0.5)], False)],
+        [(10.5, 0.5)],
+    )
+    crossing = (
+        "    [A1]\n"
+        "     |\n"
+        "  ---|->[B1]\n"
+        "     |\n"
+        "     v\n"
+        "    [C1]"
+    )
+    assert shapes(crossing) == (
+        [('A1', 4.15, 7.85, -0.2, 1.2), ('B1', 8.15, 11.85, 1.8, 3.2),
+         ('C1', 4.15, 7.85, 4.8, 6.2)],
+        [],
+        [([(5.5, 1.2), (5.5, 4.8)], True), ([(2.5, 2.5), (8.15, 2.5)], True)],
+        [],
+    )
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon
+    fig = ascii_flowsheet.ascii_plot(recycle, title='recycle')
+    ax = fig.axes[0]
+    assert not ax.axison
+    assert ax.get_title() == 'recycle'
+    assert len([i for i in ax.patches if isinstance(i, Polygon)]) == 4 # Arrowheads
+    assert len(ax.patches) == 6 # Arrowheads and boxes of units (in place of brackets)
+    assert ''.join([i.get_text() for i in ax.texts]) == 'M1S1feedproduct' # One character each
+    if not PLOT: plt.close(fig)
+    fig = ascii_flowsheet.ascii_plot(crossing, title='crossing')
+    segments = fig.axes[0].collections[0].get_segments()
+    assert [len(i) for i in segments] == [2, 11] # The horizontal line hops (9 points)
+    if not PLOT: plt.close(fig)
+    fig = ascii_flowsheet.ascii_plot("cooling_water->[M1]")
+    assert ''.join([i.get_text() for i in fig.axes[0].texts]) == 'M1coolingwater' # No underscores
+    plt.close(fig)
+    # Recycle streams and colors
+    import re
+    from matplotlib.colors import to_hex
+    nodes = ['M1', 'S1']
+    edges = [(None, 0, 'feed', 0, 'M1'), ('M1', 0, '', 0, 'S1'),
+             ('S1', 0, 'product', None, None), ('S1', 1, '', 1, 'M1')]
+    text, recycles = ascii_flowsheet.ascii_flowsheet([(i, i) for i in nodes], edges, return_recycles=True)
+    assert text == recycle
+    assert sorted(recycles) == sorted([(x, 0) for x in range(7, 14)] + [(7, 1), (7, 2), (13, 1), (13, 2)])
+    lines = ascii_flowsheet.ascii_shapes(text, recycles)[2]
+    assert [is_recycle for *_, is_recycle in lines] == [True, False, False, False]
+    colors = dict(color='gray', stream_color='blue', unit_label_color='green')
+    fig = ascii_flowsheet.ascii_plot(text, recycles=recycles, unit_periphery_color='orange', **colors)
+    ax = fig.axes[0]
+    assert [to_hex(i) for i in ax.collections[0].get_colors()] == ['#f1777f'] + 3 * [to_hex('blue')]
+    from matplotlib.patches import Rectangle
+    boxes = [i for i in ax.patches if isinstance(i, Rectangle)]
+    assert [to_hex(i.get_edgecolor()) for i in boxes] == 2 * [to_hex('orange')]
+    assert [to_hex(i.get_color()) for i in ax.texts[:2]] == 2 * [to_hex('green')] # M1
+    assert to_hex(ax.texts[-1].get_color()) == to_hex('gray') # product
+    plt.close(fig)
+    colored = ascii_flowsheet.ascii_color(text, recycles, bracket_color='orange', **colors)
+    assert re.sub(r'\x1b\[[0-9;]*m', '', colored) == text
+    assert colored.split('\n')[0] == '       \x1b[38;2;241;119;127m-------\x1b[0m' # Recycle
+    # Color inside units and transparent edges (brackets in text are shown as spaces)
+    fig = ascii_flowsheet.ascii_plot(text, unit_color='yellow', unit_periphery_color='none')
+    ax = fig.axes[0]
+    boxes = [i for i in ax.patches if isinstance(i, Rectangle)]
+    assert [to_hex(i.get_facecolor()) for i in boxes] == 2 * [to_hex('yellow')]
+    assert [i.get_edgecolor()[3] for i in boxes] == [0, 0]
+    plt.close(fig)
+    colored = ascii_flowsheet.ascii_color(text, unit_color='yellow', bracket_color='none')
+    assert re.sub(r'\x1b\[[0-9;]*m', '', colored) == text.replace('[', ' ').replace(']', ' ')
+    assert '\x1b[48;2;255;255;0mM1' in colored # Yellow background
+    # Background of everything else (rows have the same width) and title
+    colored = ascii_flowsheet.ascii_color(text, unit_color='yellow', background='black', title='Recycle')
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', colored).split('\n')
+    assert plain[:2] == ['Recycle'.ljust(25), ' ' * 25] and len(set(map(len, plain))) == 1
+    assert '\x1b[48;2;0;0;0m' in colored and '\x1b[48;2;255;255;0m' in colored
+
 if __name__ == '__main__':
+    import matplotlib.pyplot as plt
+    plt.rcParams['figure.max_open_warning'] = 0 # One figure for each test
+    PLOT = True
     test_single_unit()
     test_stream_labels()
+    test_unit_labels()
     test_units_in_series()
     test_multiple_feeds()
     test_two_feeds()
     test_multiple_products()
+    test_too_many_feeds()
+    test_too_many_products()
     test_unconnected_sections()
     test_feed_to_downstream_unit()
     test_split_to_two_units()
@@ -653,8 +872,11 @@ if __name__ == '__main__':
     test_overlapping_recycles()
     test_section_in_empty_space()
     test_manifold_into_unit_above()
+    test_manifold_into_unit_below()
     test_recycle_to_same_unit()
     test_recycle_through_unit_with_side_feed()
     test_two_recycle_loops()
     test_long_recycle_loop_with_inner_recycle()
     test_sugarcane_biorefinery()
+    test_plot()
+    plt.show()

@@ -35,7 +35,6 @@ __all__ = ('digraph_from_system',
 
 stream_node = dict(
     fillcolor='#55a8b5',
-    fontcolor='white', 
     style='filled', 
     orientation='0',
     width='0.6', 
@@ -484,7 +483,7 @@ def add_connections(f: Digraph, connections, unit_names, color=None, fontcolor=N
     f.attr('graph', overlap='orthoyx', fontname="Arial", outputorder='edgesfirst', 
            nodesep='0.5', ranksep='0.15', maxiter='1000000')
     f.attr('edge', dir='foward', fontname='Arial')
-    f.attr('node', **stream_node)
+    f.attr('node', **stream_node, fontcolor=preferences.label_color)
     index = {j: i for i, j in unit_names.items()}
     length = len(index)
     def key(x):
@@ -591,7 +590,11 @@ def save_digraph(digraph, file, format): # pragma: no coverage
     f.write(img)
     f.close()
     
-def finalize_digraph(digraph, file, format, height=None): # pragma: no coverage
+def finalize_digraph(digraph, file, format, height=None, fallback=None): # pragma: no coverage
+    """
+    Save or display a graphviz diagram. If graphviz fails, warn and call
+    `fallback` (if given), which may draw the diagram another way.
+    """
     if preferences.raise_exception: 
         if file: save_digraph(digraph, file, format)
         else: display_digraph(digraph, format, height)
@@ -605,9 +608,11 @@ def finalize_digraph(digraph, file, format, height=None): # pragma: no coverage
             warn(
                 f"a '{type(exp).__name__}' was raised when generating "
                 "graphviz diagram, possibly due to graphviz installation issues, "
-                "make sure Graphviz executables are on your systems' PATH",
+                "make sure Graphviz executables are on your systems' PATH"
+                + ("; the diagram is drawn as an ASCII flowsheet plot instead" if fallback else ""),
                 RuntimeWarning
             )
+            if fallback is not None: fallback()
 
 def inject_javascript(img: bytes):
     html = ElementTree.Element('html')
