@@ -47,7 +47,7 @@ feed->[P1]->product
 """)
 
 def test_stream_labels():
-    """Feeds and products are labeled by the first letters of their ID (up to 8 by default) followed by any digits; repeated labels are numbered. Full names are restored where they fit (labels at the edge of the diagram grow past it)."""
+    """Feeds and products are labeled by the first letters of their ID (up to 10 by default) followed by any digits; repeated labels are numbered. Full names are restored where they fit (labels at the edge of the diagram grow past it)."""
     nodes = ['M1', 'M2']
     edges = [
         (None, 0, 'sugarcane_juice', 0, 'M1'),
@@ -57,10 +57,10 @@ def test_stream_labels():
         ('M2', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-sugarcane_juice->[M1]------>[M2]->product
-                  |          |
-                  v          v
-                  coolingw1  cooling_water_out
+sugarcane_juice->[M1]-------->[M2]->product
+                  |            |
+                  v            v
+                  coolingwat1  cooling_water_out
 """)
 
 def test_unit_labels():
@@ -433,12 +433,13 @@ def test_overlapping_recycles():
         ('D1', 1, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-       -------------
-       |           |
-       |     ------|------
-       |     |     |     |
-       v     v     |     |
+             -------------
+             |           |
+             v           |
 feed->[A1]->[B1]->[C1]->[D1]->product
+       ^           |
+       |           |
+       -------------
 """)
 
 def test_section_in_empty_space():
@@ -699,28 +700,28 @@ def test_sugarcane_biorefinery():
                              imbibition_water                                                       -----------------------[P203]
                                             |                                                       |                       ^
                                             v                                                       |                       |
-                                    -------[M201]                                                   |      rvf_wash_water->[C202]->filter_cake                                ---------------[S302]->yeast            -------[P302]   -------------------------
-                                    |       ^                                                       |                       ^                                                 |               ^                       |       ^       |                       |
-                                    v       |                                                       v                       |                                                 v               |                       v       |       v                       |
-sugarcane->[U101]->[U102]->[U103]->[U201]->[S201]->[T202]->[H201]->[T203]->[P201]->[T205]->[P202]->[M202]->[H202]->[T206]->[C201]->[S202]--->[F301]->[P306]->[M301]->[H301]->[R301]->[T301]->[C301]->[M302]->[P301]->[H302]->[D302]->[M303]->[D303]->[H303]->[U301]->[H304]->[T302]->[P304]->[M304]->[T304]->ethanol
-                    |               |                               ^               ^                               ^               |         |               ^               |                       ^               |                       |                                               ^
-                    v               |                               |               |                               |               v         |               |               v                       |               v                    ---|--------                                       |
-                    s3              |                           H3PO4        lime->[T204]                     polymer               fiberfin  |  dilution_water    strippin->[D301]->vent             |               vinasse              |  |       |                  denaturant->[T303]->[P305]
-                                    v                                                                                                         |                               |                       |                                    |  v       v
-                                   [U202]->[M401]->[BT]+->emissions                                                                           |                               -------------------------                                    | [P303]->[M305]->[PWC]+->s54
-                                                    ^  |                                                                                      |                                                                                            |                  ^   |
-                                                    |  +->rejected_water_and_blowdown                                                         ----------------------------------------------------------------------------------------------                  |   +->s55
-                                                s49-+  |                                                                                                                                                                                                  s52-+   |
-                                                    |  +->ash_disposal                                                                                                                                                                                        |   +->s56
-                                boiler_makeup_water-+                                                                                                                                                                                         makeup_RO_water-+
-                                                    |                                                                                                                                                                                                         |
-                                        natural_gas-+                                                                  cooling_tower_evaporation                                                                                                          s53-+
-                                                    |                                                                  ^
-                                                s50-+                                                                  |
-                                                    |                                         [HXN]  [CWP] coolingt1->[CT]->cooling_tower_blowdown
-                                                s51-+                                                                  ^
-                                                    |                                                                  |
-                                                   -+                                            cooling_tower_chemicals
+                                    -------[M201]                                                   |      rvf_wash_water->[C202]->filter_cake                                  ---------------[S302]->yeast            -------[P302]   -------------------------
+                                    |       ^                                                       |                       ^                                                   |               ^                       |       ^       |                       |
+                                    v       |                                                       v                       |                                                   v               |                       v       |       v                       |
+sugarcane->[U101]->[U102]->[U103]->[U201]->[S201]->[T202]->[H201]->[T203]->[P201]->[T205]->[P202]->[M202]->[H202]->[T206]->[C201]->[S202]----->[F301]->[P306]->[M301]->[H301]->[R301]->[T301]->[C301]->[M302]->[P301]->[H302]->[D302]->[M303]->[D303]->[H303]->[U301]->[H304]->[T302]->[P304]->[M304]->[T304]->ethanol
+                    |               |                               ^               ^                               ^               |           |               ^               |                       ^               |                       |                                               ^
+                    v               |                               |               |                               |               v           |               |               |                       |               v                    ---|--------                                       |
+                    s3              |                           H3PO4        lime->[T204]                     polymer               fiberfines  |  dilution_water               |                       |               vinasse              |  |       |                  denaturant->[T303]->[P305]
+                                    v                                                                                                           |                               |                       |                                    |  v       v
+                                   [U202]->[M401]->[BT]+->emissions                                                                             |                               v                       |                                    | [P303]->[M305]->[PWC]+->s54
+                                                    ^  |                                                                                        |             stripping_water->[D301]->vent             |                                    |                  ^   |
+                                                    |  +->rejected_water_and_blowdown                                                           |                               |                       |                                    |                  |   +->s55
+                                                s49-+  |                                                                                        |                               -------------------------                                    |              s52-+   |
+                                                    |  +->ash_disposal                                                                          |                                                                                            |                  |   +->s56
+                                boiler_makeup_water-+                                                                                           ----------------------------------------------------------------------------------------------  makeup_RO_water-+
+                                                    |                                                                                                                                                                                                           |
+                                        natural_gas-+                                                                 cooling_tower_evaporation                                                                                                             s53-+
+                                                    |                                                                 ^
+                                                s50-+                                                                 |
+                                                    |                                      [HXN]  [CWP] coolingtow1->[CT]->cooling_tower_blowdown
+                                                s51-+                                                                 ^
+                                                    |                                                                 |
+                                                   -+                                           cooling_tower_chemicals
 """)
 
 # %% Plots
@@ -808,8 +809,8 @@ def test_plot():
     from matplotlib.colors import to_hex
     nodes = ['M1', 'S1']
     edges = [(None, 0, 'feed', 0, 'M1'), ('M1', 0, '', 0, 'S1'),
-             ('S1', 0, 'product', None, None), ('S1', 1, '', 1, 'M1')]
-    text, recycles = ascii_flowsheet.ascii_flowsheet([(i, i) for i in nodes], edges, return_recycles=True)
+             ('S1', 0, 'product', None, None), ('S1', 1, 'recycle', 1, 'M1')]
+    text, recycles = ascii_flowsheet.ascii_flowsheet([(i, i) for i in nodes], edges, recycles=['recycle'])
     assert text == recycle
     assert sorted(recycles) == sorted([(x, 0) for x in range(7, 14)] + [(7, 1), (7, 2), (13, 1), (13, 2)])
     lines = ascii_flowsheet.ascii_shapes(text, recycles)[2]
@@ -837,11 +838,12 @@ def test_plot():
     colored = ascii_flowsheet.ascii_color(text, unit_color='yellow', bracket_color='none')
     assert re.sub(r'\x1b\[[0-9;]*m', '', colored) == text.replace('[', ' ').replace(']', ' ')
     assert '\x1b[48;2;255;255;0mM1' in colored # Yellow background
-    # Background of everything else (rows have the same width) and title
+    # Title (and a blank row) above the flowsheet; the background of
+    # everything else is left to the terminal (rows are not padded)
     colored = ascii_flowsheet.ascii_color(text, unit_color='yellow', background='black', title='Recycle')
     plain = re.sub(r'\x1b\[[0-9;]*m', '', colored).split('\n')
-    assert plain[:2] == ['Recycle'.ljust(25), ' ' * 25] and len(set(map(len, plain))) == 1
-    assert '\x1b[48;2;0;0;0m' in colored and '\x1b[48;2;255;255;0m' in colored
+    assert plain == ['Recycle', '', *text.split('\n')]
+    assert '\x1b[48;2;0;0;0m' not in colored and '\x1b[48;2;255;255;0m' in colored
 
 if __name__ == '__main__':
     import matplotlib.pyplot as plt

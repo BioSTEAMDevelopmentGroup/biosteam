@@ -127,8 +127,8 @@ def test_ascii_flowsheet_interface():
             plain = re.sub(r'\x1b\[[0-9;]*m', '', printed)
             plain = '\n'.join([i.rstrip() for i in plain.split('\n')]) # Rows are padded with background
             assert plain == expected.replace('[', ' ').replace(']', ' ') + '\n'
-            assert '\x1b[48;2;0;0;0m' in printed # Background color (black in dark mode)
-            assert '\x1b[38;2;241;119;127m\x1b[48;2;0;0;0m-------' in printed # The recycle is red
+            assert '\x1b[48;2;0;0;0m' not in printed # The background is left to the terminal
+            assert '\x1b[38;2;241;119;127m-------' in printed # The recycle is red
             assert sys.diagram(format=format, display=False) == expected
         with tempfile.TemporaryDirectory() as folder:
             file = os.path.join(folder, 'flowsheet.txt')
@@ -221,12 +221,14 @@ def test_ascii_flowsheet_interface():
             "                  v            v\n"
             "                  coolingw1    cooling water out"
         )
-        assert sys.diagram(format='ascii', display=False,
-                           unit_label_length=3, stream_label_length=3) == (
-            "sugarcane juice->[Spl1]->[Spl2]->product\n"
+        # Label lengths can be set when drawing units directly (underscores
+        # are only shown as spaces by `System.diagram`)
+        from biosteam.digraph.ascii import ascii_from_units
+        assert ascii_from_units([S1, S2], unit_label_length=3, stream_label_length=3) == (
+            "sugarcane_juice->[Spl1]->[Spl2]->product\n"
             "                  |       |\n"
             "                  v       v\n"
-            "                  coo1    cooling water out"
+            "                  coo1    cooling_water_out"
         )
         fig = sys.diagram(format='ascii-plt', display=False)
         assert '_' not in ''.join([i.get_text() for i in fig.axes[0].texts])

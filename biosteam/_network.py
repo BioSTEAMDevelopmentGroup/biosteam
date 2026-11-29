@@ -10,7 +10,12 @@
 from __future__ import annotations
 from warnings import warn
 import thermosteam as tmo
-from .utils.piping import disjunctions
+from .utils.network import (
+    disjunctions,
+    sort_feeds_big_to_small,
+    find_linear_and_cyclic_paths_with_recycle,
+    remove_interaction_units,
+)
 
 __all__ = ('Network', 'repr_ins_and_outs')
 
@@ -25,7 +30,7 @@ def repr_ins_and_outs(layout, ins, outs, T, P, flow, composition, N, IDs, sort, 
             unit = stream._source
             source_info = f'from  {type(unit).__name__}-{unit}' if unit else ''
             name = str(stream)
-            if name == '-' and source_info: 
+            if name == '-' and source_info:
                 name = ''
             else:
                 name += '  '
@@ -45,7 +50,7 @@ def repr_ins_and_outs(layout, ins, outs, T, P, flow, composition, N, IDs, sort, 
             unit = stream._sink
             sink_info = f'to  {type(unit).__name__}-{unit}' if unit else ''
             name = str(stream)
-            if name == '-' and sink_info: 
+            if name == '-' and sink_info:
                 name = ''
             else:
                 name += '  '
@@ -62,38 +67,13 @@ def repr_ins_and_outs(layout, ins, outs, T, P, flow, composition, N, IDs, sort, 
 
 # %% Special network configuration
 
-
-def feed_complexity(stream):
-    if hasattr(stream, 'mol'):
-        return stream.F_mass * (stream.mol != 0).sum()** 2
-    else:
-        return stream.F_mass
-
 def dummy_feed(sink):
     """Return an empty stream that acts as a feed to the given unit (without connecting it)."""
     stream = tmo.Stream(None, thermo=getattr(sink, 'thermo', None))
     stream._sink = sink
     return stream
 
-def sort_feeds_big_to_small(feeds):
-    if feeds:
-        feed_priorities = tmo.Stream.feed_priorities
-        feed_complexities = {i: feed_complexity(i) for i in feeds}
-        def feed_priority(feed):
-            if feed in feed_priorities:
-                return feed_priorities[feed]
-            elif feed:
-                try:
-                    return 1. - feed_complexities[feed] / max_complexity if max_complexity else 1.
-                except:
-                    return 2
-            else:
-                return 2.
-        max_complexity = max(feed_complexities.values())
-        feeds.sort(key=feed_priority)
-
 # %% Path tools
-
 
 class PathSource:
     
@@ -105,100 +85,17 @@ class PathSource:
             self.units = units = set()
             for i in source.units: i.get_downstream_units(ends=ends, downstream_units=units, universal=False)
         else:
-            self.units = units = source.get_downstream_units(ends=ends, universal=False)
+            self.units = source.get_downstream_units(ends=ends, universal=False)
             
     def downstream_from(self, other):
         source = self.source
         if isinstance(source, Network):
-            return self is not other and any([i in other.units for i in source.units])
+            return self is not other and not source.units.isdisjoint(other.units)
         else:
             return source in other.units
         
     def __repr__(self):
         return f"{type(self).__name__}({str(self.source)})"
-   
-
-def find_linear_and_cyclic_paths_with_recycle(feed, ends, units):
-    paths_with_recycle, linear_paths = find_paths_with_and_without_recycle(
-        feed, ends, units
-    )
-    cyclic_paths_with_recycle = []
-    for path_with_recycle in paths_with_recycle:
-        cyclic_path_with_recycle = path_with_recycle_to_cyclic_path_with_recycle(path_with_recycle)
-        cyclic_paths_with_recycle.append(cyclic_path_with_recycle)
-    cyclic_paths_with_recycle.sort(key=lambda x: -len(x[0]))
-    return simplified_linear_paths(linear_paths), cyclic_paths_with_recycle
-
-def find_paths_with_and_without_recycle(feed, ends, units):
-    paths_without_recycle  = []
-    paths_with_recycle = []
-    fill_path(feed, [], paths_with_recycle, paths_without_recycle, ends, units)
-    return paths_with_recycle, paths_without_recycle
-
-def fill_path(feed, path, paths_with_recycle,
-              paths_without_recycle,
-              ends, units):
-    unit = feed.sink
-    if not unit or unit._universal or unit not in units:
-        paths_without_recycle.append(path)
-    elif feed in ends:
-        paths_without_recycle.append(path)
-    elif unit in path: 
-        if len(unit.outs) == 1 and unit.outs[0] in ends: 
-            paths_without_recycle.append(path)
-        else:
-            ends.add(feed)
-            path_with_recycle = path, feed
-            paths_with_recycle.append(path_with_recycle)
-    else:
-        path.append(unit)
-        outlets = unit._outs
-        if outlets:
-            first_outlet, *other_outlets = outlets
-            for outlet in other_outlets:
-                new_path = path.copy()
-                fill_path(outlet, new_path,
-                          paths_with_recycle,
-                          paths_without_recycle,
-                          ends, units)
-            fill_path(first_outlet, path,
-                      paths_with_recycle,
-                      paths_without_recycle,
-                      ends, units)
-
-def path_with_recycle_to_cyclic_path_with_recycle(path_with_recycle):
-    path, recycle = path_with_recycle
-    unit = recycle.sink
-    recycle_index = path.index(unit)
-    return (path[recycle_index:], recycle)
-
-def simplified_linear_paths(linear_paths):
-    if not linear_paths: return linear_paths
-    linear_paths.sort(key=len)
-    units, *unit_sets = [set(i) for i in linear_paths]
-    for i in unit_sets: units.update(i)
-    simplified_paths = []
-    for i, path in enumerate(linear_paths):
-        simplify_linear_path(path, unit_sets[i:])
-        if path:
-            # add_back_ends(path, units)
-            simplified_paths.append(path)
-    simplified_paths.reverse()
-    return simplified_paths
-    
-def simplify_linear_path(path, unit_sets):
-    if path and unit_sets:
-        for unit in path.copy():
-            for unit_set in unit_sets:
-                if unit in unit_set:
-                    path.remove(unit)
-                    break
-
-def add_back_ends(path, units):
-    for outlet in path[-1]._outs:
-        sink = outlet._sink 
-        if sink in units: 
-            path.append(sink)
 
 def nested_network_units(path):
     units = set()
@@ -210,21 +107,6 @@ def nested_network_units(path):
             units.add(i)
     return units
 
-def remove_interaction_units(units):
-    new_units = []
-    old_connections = []
-    interaction_units = []
-    for u in units:
-        if u._interaction:
-            for inlet, outlet in zip(u.ins, u.outs):
-                old_connections.append(inlet.get_connection())
-                old_connections.append(outlet.get_connection())
-            interaction_units.append(u)
-            continue
-        new_units.append(u)
-    for u in interaction_units: 
-        u.disconnect(join_ends=True)
-    return new_units, old_connections
 
 # %% Network
 
@@ -315,34 +197,6 @@ class Network:
             if isinstance(i, Network): i.get_all_recycles(all_recycles)
         return all_recycles
     
-    def sort_without_recycle(self, ends):
-        if self.recycle: return
-        path = tuple(self.path)
-        
-        def sort(network):
-            subpath = tuple(network.path)
-            for o, j in enumerate(subpath):
-                if isinstance(j, Network):
-                    added = sort(j)
-                    if added: return True
-                elif j in sources: 
-                    self.path.remove(u)
-                    network.path.insert(o + 1, u)
-                    return True
-                    
-        for n, u in enumerate(path):
-            if isinstance(u, Network): continue
-            sources = set([i.source for i in u.ins if i.source and i not in ends])
-            subpath = path[n+1:]
-            for m, i in enumerate(subpath):
-                if isinstance(i, Network):
-                    added = sort(i)
-                    if added: break
-                elif i in sources: 
-                    self.path.remove(u)
-                    self.path.insert(n + m, u)
-                    break
-    
     def sort(self, ends):
         isa = isinstance
         for i in self.path: 
@@ -352,21 +206,23 @@ class Network:
         if not N: return
         for _ in range(N * N):
             stop = True
+            reordered = False
             for i in range(N - 1):
                 upstream = path_sources[i]
                 for j in range(i + 1, N):
                     downstream = path_sources[j]
                     if upstream.downstream_from(downstream):
                         if downstream.downstream_from(upstream):
-                            if isinstance(downstream.source, Network):
-                                if isinstance(upstream.source, Network):
-                                    recycles = downstream.source.streams.intersection(upstream.source.streams) 
+                            if isa(downstream.source, Network):
+                                if isa(upstream.source, Network):
+                                    recycles = downstream.source.streams.intersection(upstream.source.streams)
                                 else:
                                     recycles = downstream.source.streams.intersection(upstream.source.outs)
-                            elif isinstance(upstream.source, Network):
+                            elif isa(upstream.source, Network):
                                 recycles = upstream.source.streams.intersection(downstream.source.outs)
                             else:
-                                recycles = set([i for i in upstream.source.outs if i in downstream.source.ins])
+                                downstream_ins = downstream.source.ins
+                                recycles = {i for i in upstream.source.outs if i in downstream_ins}
                             recycles = [i for i in recycles if i not in ends]
                             if recycles:
                                 self.add_recycle(set(recycles))
@@ -374,10 +230,12 @@ class Network:
                         else:
                             path_sources.remove(downstream)
                             path_sources.insert(i, downstream)
-                            upstream = downstream
                             stop = False
+                            reordered = True
                         break
-            if stop: break
+            # Without reordering, all remaining passes would repeat this one
+            # exactly (re-adding the same recycles), so the result is final.
+            if not reordered: break
         self.path = [i.source for i in path_sources]
         if not stop: warn(RuntimeWarning('network path could not be determined'))
     
@@ -407,8 +265,7 @@ class Network:
         linear_paths, cyclic_paths_with_recycle = find_linear_and_cyclic_paths_with_recycle(
             feedstock, ends, units
         )
-        linear_networks = [Network(i) for i in linear_paths]
-        if linear_networks:
+        if linear_paths:
             network, *linear_networks = [Network(i) for i in linear_paths]
             for linear_network in linear_networks:
                 network.join_linear_network(linear_network) 
@@ -474,7 +331,7 @@ class Network:
                 unit_set.discard(au)
         units = [u for u in units if u in unit_set] 
         feeds = tmo.utils.feeds_from_units(units) + [dummy_feed(i) for i in units if not i._ins]
-        sort_feeds_big_to_small(feeds)
+        sort_feeds_big_to_small(feeds, tmo.Stream.feed_priorities)
         if feeds:
             feedstock, *feeds = feeds
             if not ends:
@@ -682,11 +539,11 @@ class Network:
                 self.recycle = {self.recycle, stream}
      
     def _remove_overlap(self, network, path_tuple):
-        path = self.path
+        # path_tuple is always a snapshot of the current path; filter in place
+        # (other objects may share the path list).
         units = network.units
         isa = isinstance
-        for i in path_tuple:
-            if (not isa(i, Network) and i in units): path.remove(i)
+        self.path[:] = [i for i in path_tuple if isa(i, Network) or i not in units]
     
     def _append_linear_network(self, network):
         self.path.extend(network.path)

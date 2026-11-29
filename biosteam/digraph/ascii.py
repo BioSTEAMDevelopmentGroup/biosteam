@@ -32,11 +32,15 @@ be plotted with matplotlib, with lines drawn from unit to unit (see
 
 The layout is created as follows:
 
-1. The longest chain of units along the system path (the main line) is
-   placed on one row, left to right.
-2. Return paths of recycle loops (chains of units that lead back to an
-   upstream unit) wrap around the main line, above or below it. Branches
-   that feed into or leave the main line are placed on rows above or below.
+1. Linear paths and cycles are found with biosteam's network tools
+   (`find_linear_and_cyclic_paths_with_recycle`): paths end at the recycle
+   streams given (e.g., the recycles of a system) and the cycle of each
+   recycle stream is found from the recycle itself. The longest linear path
+   (the main line) is placed on one row, left to right.
+2. Return paths of recycle loops (units at the end of a cycle that lead back
+   to an upstream unit) wrap around the main line, above or below it.
+   Branches (the other linear segments) that feed into or leave the main
+   line are placed on rows above or below.
 3. Streams are routed orthogonally with an A* search that penalizes bends
    and crossings, and joins streams with the same source or sink.
 4. Branches are added one at a time (the main line first): for each new
@@ -47,10 +51,13 @@ The layout is created as follows:
    smallest height.
 
 Unconnected sections of a flowsheet are drawn separately. The layout engine
-does not depend on biosteam (see `ascii_flowsheet`).
+works with any nodes and edges (see `ascii_flowsheet`); only the path tools
+of biosteam's networks are used.
 
 """
 import heapq
+import numpy as np
+from biosteam.utils.network import find_linear_and_cyclic_paths_with_recycle
 
 __all__ = (
     'ascii_flowsheet',
@@ -73,6 +80,14 @@ OVERLAP_COST = 500
 PORT_BEND_COST = 25 # Bending right next to a port, junction, or arrow (an error)
 ADJACENT_COST = 12 # Running right next to another line (an error)
 JUNCTION_COST = 2 # Joining lines with the same source or sink
+# Loss of layouts (in errors; overlaps, jogs, lines right next to each other,
+# and label collisions count as one error each)
+FAILED_ERROR = 10 # Streams that could not be drawn
+JUNCTION_ERROR = 0.2
+CROSSING_ERROR = 0.3
+BEND_ERROR = 0.5
+STRETCH_ERROR = 0.1 # Each extra cell of lines between units side by side
+RECYCLE_ELBOWS = 2 # Every recycle loop has at least two elbows
 # Extra rows, extra columns, and extra rows between units off the main line
 # (tried for the whole flowsheet once every branch is placed)
 FINAL_SPACINGS = ((0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0))
@@ -112,10 +127,22 @@ class _Node:
     def internal_outlets(self):
         return [i for i in self.outlets if i.dst is not None]
 
+    # Interface with the path tools of biosteam's networks (nodes act as
+    # units and edges act as streams)
+    _universal = False
+
+    @property
+    def _outs(self):
+        return self.outlets
+
+    @property
+    def outs(self):
+        return self.outlets
+
 
 class _Edge:
     __slots__ = ('src', 'src_index', 'label', 'dst_index', 'dst',
-                 'src_port', 'dst_port', 'back', 'name')
+                 'src_port', 'dst_port', 'back', 'recycle', 'name')
 
     def __init__(self, src, src_index, label, dst_index, dst):
         self.src = src
@@ -125,8 +152,13 @@ class _Edge:
         self.dst = dst
         self.src_port = None
         self.dst_port = None
-        self.back = (src is not None and dst is not None and src.order >= dst.order)
+        self.back = False # Drawn as a recycle (going back to an upstream unit)
+        self.recycle = False # Recycle stream given by the user (lines are tagged)
         self.name = label
+
+    @property
+    def sink(self): # Interface with the path tools of biosteam's networks
+        return self.dst
 
 
 def _port_cell(node, port):
@@ -181,67 +213,93 @@ class _Grid:
             else:
                 self.collisions += 1
 
+    def to_array(self):
+        """Turn the canvas into an array of characters (once every line is
+        drawn; lines are drawn cell by cell, which is faster with lists)."""
+        if not isinstance(self.chars, np.ndarray):
+            self.chars = _canvas([''.join(i) for i in self.chars], self.width)
+
     def compact(self):
-        """Remove columns that only lengthen horizontal lines or widen gaps."""
+        """Remove columns that only lengthen horizontal lines or widen gaps,
+        then rows that only lengthen vertical lines or widen gaps."""
+        self.to_array()
         chars = self.chars
-        W = self.width
-        H = self.height
-        kept = []
-        for x in range(W):
-            if kept and x + 1 < W:
-                left = kept[-1]
-                removable = True
-                for y in range(H):
-                    row = chars[y]
-                    c = row[x]
-                    if c == ' ':
-                        if row[left] != ' ' and row[x + 1] != ' ': removable = False; break
-                    elif c == '-':
-                        if row[left] != '-' and row[x + 1] != '-': removable = False; break
-                    else:
-                        removable = False; break
-                if removable: continue
-            kept.append(x)
-        if len(kept) < W:
-            self.chars = chars = [[row[x] for x in kept] for row in chars]
-            self.width = W = len(kept)
+        kept = _kept_columns(chars, '-')
+        if len(kept) < self.width:
+            self.chars = chars = chars[:, kept]
+            self.width = len(kept)
             index = {x: i for i, x in enumerate(kept)}
             self.tags = set([(index[x], y) for x, y in self.tags if x in index])
-        # Remove rows that only lengthen vertical lines or widen gaps
-        kept = []
-        for y in range(H):
-            if kept and y + 1 < H:
-                above = chars[kept[-1]]
-                below = chars[y + 1]
-                row = chars[y]
-                removable = True
-                for x in range(W):
-                    c = row[x]
-                    if c == ' ':
-                        if above[x] != ' ' and below[x] != ' ': removable = False; break
-                    elif c == '|':
-                        if above[x] != '|' and below[x] != '|': removable = False; break
-                    else:
-                        removable = False; break
-                if removable: continue
-            kept.append(y)
-        if len(kept) < H:
-            self.chars = [chars[y] for y in kept]
+        kept = _kept_columns(chars.T, '|')
+        if len(kept) < self.height:
+            self.chars = chars[kept]
             self.height = len(kept)
             index = {y: i for i, y in enumerate(kept)}
             self.tags = set([(x, index[y]) for x, y in self.tags if y in index])
 
     def render(self):
         self.compact()
-        lines = [''.join(i).rstrip() for i in self.chars]
-        top = 0
-        while lines and not lines[0]:
-            lines.pop(0)
-            top += 1
-        while lines and not lines[-1]: lines.pop()
-        indent = min([len(i) - len(i.lstrip()) for i in lines if i], default=0)
+        chars = self.chars
+        used = chars != ' '
+        rows = np.flatnonzero(used.any(axis=1))
+        if not rows.size:
+            self.tags = set([(x, y - self.height) for x, y in self.tags])
+            return ''
+        top = rows[0]
+        bottom = rows[-1] + 1
+        indent = int(used[rows].argmax(axis=1).min()) # Blank columns on the left
         self.tags = set([(x - indent, y - top) for x, y in self.tags])
-        return '\n'.join([i[indent:] for i in lines])
+        return '\n'.join([i.rstrip() for i in _lines(chars[top:bottom, indent:])])
+
+
+def _canvas(lines, width=None):
+    """Return lines of text as an array of characters (padded with spaces)."""
+    H = len(lines)
+    W = max([len(i) for i in lines], default=0) if width is None else width
+    if not (H and W): return np.full((H, W), ' ', dtype='<U1')
+    return np.array([i.ljust(W) for i in lines], dtype=f'<U{W}').view('<U1').reshape(H, W)
+
+
+def _lines(canvas):
+    """Return the rows of an array of characters as strings."""
+    H, W = canvas.shape
+    if not W: return [''] * H
+    return np.ascontiguousarray(canvas).view(f'<U{W}')[:, 0].tolist()
+
+
+def _kept_columns(chars, line):
+    """
+    Return the columns kept when removing columns that only lengthen lines
+    drawn with the given character or widen gaps: every character in the
+    column is a space with a space on its left (in the last column kept) or
+    right, or a line with a line on its left or right. The first and last
+    columns are kept.
+    """
+    H, W = chars.shape
+    if W < 3: return list(range(W))
+    blank = chars == ' '
+    lined = chars == line
+    candidate = (blank | lined).all(axis=0).tolist()
+    # Each column as a bitmask of rows (the column a removed column is
+    # compared with depends on the columns removed before it)
+    B = _bitmasks(blank)
+    L = _bitmasks(lined)
+    kept = [0]
+    for x in range(1, W - 1):
+        if candidate[x]:
+            k = kept[-1]
+            if not (B[x] & ~(B[k] | B[x + 1]) or L[x] & ~(L[k] | L[x + 1])): continue
+        kept.append(x)
+    kept.append(W - 1)
+    return kept
+
+
+def _bitmasks(mask):
+    """Return each column of a boolean array as an integer (a bit per row)."""
+    H, W = mask.shape
+    packed = np.packbits(mask, axis=0).T.tobytes()
+    n = len(packed) // W
+    return [int.from_bytes(packed[i:i + n], 'big') for i in range(0, n * W, n)]
 
 
 def _minimum_bends(x, y, d, gx, gy, gd):
@@ -396,6 +454,92 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
     return None, None, None
 
 
+def _recycle_route(grid, start, start_dir, goal, goal_dir, source, sink):
+    """
+    Route a recycle by rule: leave the port straight up (or down), turn
+    toward the sink (left or right) as soon as the line can go straight over
+    to it without errors, and go straight down (or up) into the sink. If the
+    line cannot go over, it continues up (or down, in the direction it
+    started) and tries again. Return the path (as in `_route`) and the
+    number of steps beyond the shortest path, or None and None if the rule
+    does not apply (the line does not leave and enter on the same side) or
+    no path is free of errors.
+    """
+    x0, y0 = start
+    gx, gy = goal
+    if start_dir in (LEFT, RIGHT) and goal_dir in (UP, DOWN):
+        # Leaving a unit of the branch (already up or down) toward the sink:
+        # straight over, then straight down (or up) into the sink
+        if DX[start_dir] * (gx - x0) < 1 or DY[goal_dir] * (gy - y0) < 2: return None, None
+        path = [(i, y0, start_dir) for i in range(x0, gx + DX[start_dir], DX[start_dir])]
+        path += [(gx, i, goal_dir) for i in range(y0 + DY[goal_dir], gy + DY[goal_dir], DY[goal_dir])]
+        return (path, 0) if _clear(grid, path, source, sink) else (None, None)
+    if start_dir not in (UP, DOWN) or goal_dir != (start_dir + 2) % 4: return None, None
+    if abs(gx - x0) < 2: return None, None # No room to go over without jogs
+    step = DY[start_dir]
+    over = RIGHT if gx > x0 else LEFT
+    dx = DX[over]
+    # Turn at least one cell after the port and two cells before the arrow
+    y = min(y0 + step, gy - 2) if step < 0 else max(y0 + step, gy + 2)
+    steps = 0
+    while 0 <= y < grid.height:
+        path = [(x0, i, start_dir) for i in range(y0, y + step, step)]
+        path += [(i, y, over) for i in range(x0 + dx, gx + dx, dx)]
+        path += [(gx, i, goal_dir) for i in range(y - step, gy - step, -step)]
+        if _clear(grid, path, source, sink): return path, steps
+        y += step
+        steps += 1
+    return None, None
+
+
+def _clear(grid, path, source, sink):
+    """
+    Return whether a path (from a free port to a free goal) can be drawn
+    without errors: no overlaps, no turns right above or below units, no
+    lines right next to other lines (with a different source and sink) or
+    text, and only crossings at right angles.
+    """
+    state = grid.state
+    chars = grid.chars
+    sources = grid.source
+    sinks = grid.sink
+    orientation = grid.orientation
+    vertical_only = grid.vertical_only
+    W = grid.width
+    H = grid.height
+    own = set([(x, y) for x, y, _ in path])
+    n = len(path)
+    for i in range(1, n - 1):
+        x, y, d = path[i]
+        if not (0 <= x < W and 0 <= y < H): return False
+        if sources[y][x] == source or sinks[y][x] == sink: return False
+        horizontal = d in (LEFT, RIGHT)
+        bend = path[i + 1][2] != d
+        s = state[y][x]
+        if bend:
+            if s != FREE or (x, y) in vertical_only: return False
+        elif s != FREE:
+            # Only crossings at right angles
+            if not ((s == VERTICAL and horizontal) or (s == HORIZONTAL and not horizontal)): return False
+            continue
+        elif horizontal and (x, y) in vertical_only:
+            return False
+        # Lines right next to other lines or text
+        if horizontal:
+            neighbors = ((x, y - 1), (x, y + 1))
+            kinds = (HORIZONTAL, CORNER)
+        else:
+            neighbors = ((x - 1, y), (x + 1, y))
+            kinds = (VERTICAL, CORNER)
+        for nx, ny in neighbors:
+            if not (0 <= nx < W and 0 <= ny < H) or (nx, ny) in own: continue
+            if ((state[ny][nx] == CROSSING or orientation[ny][nx] in kinds)
+                and sources[ny][nx] != source and sinks[ny][nx] != sink): return False
+            if not horizontal and not bend and chars[ny][nx] not in ' -|': return False
+    x, y, _ = path[-1]
+    return 0 <= x < W and 0 <= y < H
+
+
 def _branches(grid, source):
     """Return starts that branch off lines from the given source."""
     starts = []
@@ -508,43 +652,122 @@ class _Layout:
         self.nodes = nodes
         self.edges = edges
         self.internal = [e for e in edges if e.src is not None and e.dst is not None]
+        self.find_paths()
         self.find_loops()
         self.assign_columns()
         self.find_main_line()
+        self.find_recycle_branches()
         self.find_groups()
 
+    def find_paths(self):
+        """
+        Find linear paths and cyclic paths (with the stream that closes each
+        cycle) with `find_linear_and_cyclic_paths_with_recycle` from
+        biosteam's network tools. Paths end at recycle streams (those given);
+        the cycle of each recycle stream is found from the recycle itself.
+        Cycles not broken by the given recycles (e.g., when no recycles are
+        given) are broken at the stream that closes them. Units are then
+        sorted in processing order (streams that are not recycles go to units
+        further down the order).
+        """
+        nodes = self.nodes
+        units = frozenset(nodes)
+        recycles = [e for e in self.internal if e.recycle]
+        ends = set(recycles)
+        feeds = sorted([e for e in self.edges if e.src is None and e.dst in units],
+                       key=lambda e: (e.dst.order, e.dst_index))
+        feeds += [_Edge(None, 0, '', 0, n) for n in nodes if not n.inlets] # Dummy feeds
+        linear = []
+        cycles = {}
+        def add(paths, cyclic_paths):
+            linear.extend([list(i) for i in paths])
+            for path, recycle in cyclic_paths:
+                if recycle not in cycles: cycles[recycle] = path
+        for feed in feeds:
+            add(*find_linear_and_cyclic_paths_with_recycle(feed, ends, units))
+        for recycle in recycles: # Cycle of each recycle stream
+            local_ends = ends.difference([recycle])
+            add(*find_linear_and_cyclic_paths_with_recycle(recycle, local_ends, units))
+            ends.update(local_ends)
+        for e in ends:
+            if e.src is not None and e.dst is not None: e.back = True
+        # Processing order (the order given is kept where possible)
+        indegree = {n: 0 for n in nodes}
+        for e in self.internal:
+            if not e.back: indegree[e.dst] += 1
+        ready = [(n.order, n) for n in nodes if not indegree[n]]
+        heapq.heapify(ready)
+        remaining = set(nodes)
+        order = []
+        while remaining:
+            if not ready: # Break cycles that were not found
+                n = min(remaining, key=lambda n: n.order)
+                for e in n.internal_inlets():
+                    if not e.back and e.src in remaining: e.back = True
+                heapq.heappush(ready, (n.order, n))
+                indegree[n] = 0
+            _, n = heapq.heappop(ready)
+            if n not in remaining: continue
+            remaining.discard(n)
+            order.append(n)
+            for e in n.internal_outlets():
+                if e.back or e.dst not in remaining: continue
+                indegree[e.dst] -= 1
+                if not indegree[e.dst]: heapq.heappush(ready, (e.dst.order, e.dst))
+        for i, n in enumerate(order): n.order = i
+        self.nodes = order
+        self.linear_paths = linear
+        self.cycles = [(path, recycle) for recycle, path in cycles.items()]
+
     def find_main_line(self):
+        """The main line is the longest linear path (without units in the
+        return paths of recycle loops)."""
         if not self.internal:
             self.main = []
             return
-        nodes = [n for n in self.nodes if n not in self.loop_nodes]
-        best = {}
-        parent = {}
-        for n in nodes:
-            best[n] = 1
-            parent[n] = None
-            for e in n.internal_inlets():
-                if not e.back and e.src in best and best[e.src] + 1 > best[n]:
-                    best[n] = best[e.src] + 1
-                    parent[n] = e.src
-        end = max(nodes, key=lambda n: (best[n], -n.order))
-        main = []
-        while end is not None:
-            main.append(end)
-            end = parent[end]
-        self.main = main[::-1]
+        loop_nodes = self.loop_nodes
+        def connected(path):
+            return all([any([e.dst is b and not e.back for e in a.outlets])
+                        for a, b in zip(path, path[1:])])
+        best = None
+        for path in self.linear_paths:
+            path = [n for n in path if n not in loop_nodes]
+            if not path or not connected(path): continue
+            key = (len(path), -path[-1].order)
+            if best is None or key > best[0]: best = (key, path)
+        if best is None:
+            nodes = [n for n in self.nodes if n not in loop_nodes]
+            self.main = nodes[:1]
+        else:
+            self.main = best[1]
+
+    def find_recycle_branches(self):
+        """
+        Find the branch of each recycle: the units at the end of its cycle
+        that are off the main line (in order), the unit of the main line the
+        branch leaves from (first), and the unit the recycle goes back to
+        (last; both should be on the main line). There are at least two
+        elbows between the first and last units.
+        """
+        main = set(self.main)
+        branches = []
+        for path, e in self.cycles:
+            k = len(path)
+            while k and path[k - 1] not in main: k -= 1
+            first = path[k - 1] if k else None
+            branches.append((first, path[k:], e.dst, e))
+        self.recycle_branches = branches
 
     def find_loops(self):
-        """Find return paths of recycle loops (chains of units with one
-        internal inlet and one internal outlet that end in a recycle)."""
+        """Find return paths of recycle loops: units at the end of cycles
+        with one internal inlet and one internal outlet (and no products)."""
         used = set()
         loops = []
-        for e in sorted(self.internal, key=lambda e: e.src.order):
-            if not e.back: continue
+        for path, e in sorted(self.cycles, key=lambda x: x[1].src.order):
             target = e.dst
+            if path[-1] is not e.src: continue
             chain = []
-            current = e.src
-            while True:
+            for current in reversed(path):
                 if current in used or current is target: break
                 ins = current.internal_inlets()
                 outs = current.internal_outlets()
@@ -552,9 +775,7 @@ class _Layout:
                 if len(outs) != len(current.outlets): break # Products stay on the main line
                 if outs[0] is not e and outs[0].dst is not (chain[0] if chain else None): break
                 chain.insert(0, current)
-                previous = ins[0].src
-                if previous in chain or ins[0].back: break
-                current = previous
+                if ins[0].src in chain or ins[0].back: break
             if not chain: continue
             origin = chain[0].internal_inlets()[0].src
             if origin in chain or origin is target: continue
@@ -593,7 +814,11 @@ class _Layout:
         self.loop_nodes = loop_nodes
 
     def find_groups(self):
-        """Groups of units placed together above or below the main line."""
+        """Groups of units placed together above or below the main line: the
+        return paths of recycle loops and the linear segments of branches
+        (linear paths simplified with biosteam's network tools, so that each
+        unit is only in the longest path it is in)."""
+        from biosteam.utils.network import simplified_linear_paths
         main = set(self.main)
         groups = [list(chain) for _, chain, _ in self.loops]
         rest = [n for n in self.nodes if n not in main and n not in self.loop_nodes]
@@ -603,21 +828,15 @@ class _Layout:
         rest = [n for n in rest if not n.free]
         rest_set = set(rest)
         seen = set()
-        for n in rest:
-            if n in seen: continue
-            group = []
-            stack = [n]
-            seen.add(n)
-            while stack:
-                m = stack.pop()
-                group.append(m)
-                for e in m.internal_inlets() + m.internal_outlets():
-                    other = e.src if e.dst is m else e.dst
-                    if other in rest_set and other not in seen:
-                        seen.add(other)
-                        stack.append(other)
-            group.sort(key=lambda n: n.order)
-            groups.append(group)
+        branches = []
+        for path in simplified_linear_paths([list(i) for i in self.linear_paths]):
+            group = [n for n in path if n in rest_set and n not in seen]
+            seen.update(group)
+            if group: branches.append(group)
+        branches.extend([[n] for n in rest if n not in seen])
+        for group in branches: group.sort(key=lambda n: n.order)
+        branches.sort(key=lambda group: group[0].order)
+        groups.extend(branches)
         self.groups = groups
         self.n_loops = len(self.loops)
 
@@ -1479,15 +1698,15 @@ class _Layout:
         """
         names = {e.label: e.name for e in self.edges
                  if (e.src is None) != (e.dst is None) and e.name and e.label}
+        grid.to_array()
         chars = grid.chars
         state = grid.state
         W = grid.width
-        H = grid.height
         # Full names must fit within the drawing (they do not widen it)
-        used = [x for row in chars for x, c in enumerate(row) if c != ' ']
-        if not used: return
-        left = min(used)
-        right = max(used)
+        used = np.flatnonzero((chars != ' ').any(axis=0))
+        if not used.size: return
+        left = used[0]
+        right = used[-1]
         for feed, y, x, text, index in drawn_text:
             if feed:
                 label = text[:-2] if text.endswith(('->', '-+')) else text
@@ -1506,15 +1725,14 @@ class _Layout:
                 begin = start
                 cells = range(start + len(label), start + len(name) + 2)
             if begin < left or begin + len(name) - 1 > right: continue
-            if any([0 <= c < W and chars[y][c] != ' ' for c in cells]): continue
+            if (chars[y, max(cells.start, 0):max(min(cells.stop, W), 0)] != ' ').any(): continue
             _, a0, b0 = labels_drawn[feed][index]
             a1 = a0 - extra if feed else a0
             b1 = b0 if feed else b0 + extra
             if any([abs(yy - y) == 1 and aa <= b1 and a1 <= bb
                     for i, (yy, aa, bb) in enumerate(labels_drawn[feed]) if i != index]): continue
-            for i, c in enumerate(name):
-                chars[y][begin + i] = c
-                state[y][begin + i] = BLOCKED
+            chars[y, begin:begin + len(name)] = list(name)
+            state[y][begin:begin + len(name)] = [BLOCKED] * len(name)
             labels_drawn[feed][index] = (y, a1, b1)
 
     def draw(self, extra):
@@ -1641,17 +1859,33 @@ class _Layout:
         # Shorter lines first; recycles to units further left go outside
         ports.sort(key=lambda x: (abs(x[1][0] - x[2][0]) + abs(x[1][1] - x[2][1]),
                                   x[0].back, -x[2][0] if x[0].back else 0))
+        # The best this layout can do: two elbows for each recycle loop and
+        # the junctions of feeds, products, and manifolds (already drawn)
+        loops = len([e for e, _, _ in ports if e.back])
+        self.optimum = RECYCLE_ELBOWS * BEND_ERROR * loops + JUNCTION_ERROR * sum([i.count('+') for i in grid.chars])
+        self.rule_errors = float('inf')
+        self.unreached = unreached = set() # Recycles that are not on their shortest path by rule
+        # Lower bound of the loss as lines are drawn (lines that may be
+        # shortened later count as their best case, with no loss; the elbows
+        # of a loop may be at its units, so its lines may have none)
+        bound = getattr(self, 'bound', None)
+        lower = grid.collisions
         crossings = overlaps = bends = jogs = adjacent = failed = 0
         drawn_lines = {}
         paths = {}
         used = set()
         connected = set() # Sources and sinks already connected by a line
         for e, start, goal in ports:
+            if bound is not None and lower > bound + 1e-9:
+                # The loss can only get worse than a previous trial
+                return None, (lower, *[float('inf')] * 5)
             if not (grid.inside(*start) and grid.inside(*goal)):
                 failed += 1
+                lower += FAILED_ERROR
                 continue
             if grid.chars[start[1]][start[0]] != ' ' or grid.chars[goal[1]][goal[0]] != ' ':
                 failed += 1 # Port on top of text
+                lower += FAILED_ERROR
                 continue
             if e in starts:
                 _, start_dir, source = starts[e]
@@ -1668,9 +1902,15 @@ class _Layout:
                 grid.state[start[1]][start[0]] = FREE
             goal_open = goal not in used
             if goal_open: grid.state[goal[1]][goal[0]] = FREE
-            path, start_junction, end_junction = _route(
-                grid, options, goal, goal_dir, goal_open, source, sink
-            )
+            path = start_junction = end_junction = None
+            if e.back:
+                if goal_open and start not in used: # Recycles follow the rule
+                    path, steps = _recycle_route(grid, start, start_dir, goal, goal_dir, source, sink)
+                if path is None or steps: unreached.add(e) # Not the shortest path by rule
+            if path is None: # Otherwise, search for the best path
+                path, start_junction, end_junction = _route(
+                    grid, options, goal, goal_dir, goal_open, source, sink
+                )
             if path is not None:
                 if start_junction is None: used.add(start)
                 if end_junction is None: used.add(goal)
@@ -1678,9 +1918,12 @@ class _Layout:
                 if (x, y) not in used and grid.state[y][x] == FREE: grid.state[y][x] = BLOCKED
             if path is None:
                 failed += 1
+                lower += FAILED_ERROR
                 continue
             c, o, b, j, a = _draw_path(grid, path, _arrow[e.dst_port[0]],
                                        start_junction, end_junction, source, sink)
+            if not ((e.back or e.src.loop or e.dst.loop) and not (start_junction or end_junction)):
+                lower += o + j + a + CROSSING_ERROR * c + BEND_ERROR * b # Not shortened later
             drawn_lines[e] = (path, start_junction, end_junction, source, sink,
                               (c, o, b, j, a), start, start_dir, goal, goal_dir)
             crossings += c
@@ -1730,25 +1973,30 @@ class _Layout:
                     if lo <= x <= hi and (y < outer if above else y > outer):
                         outside += 1
                         break
-        for e, cells in paths.items(): # Cells of recycle lines
-            if e.back: grid.tags.update(cells)
+        for e, cells in paths.items(): # Cells of lines of recycle streams
+            if e.recycle: grid.tags.update(cells)
+        grid.to_array() # Every line is drawn; the rest works on the whole canvas
         self.restore_names(grid, drawn_text, labels_drawn)
         # Labels must only touch their own arrow or stub
         touching_labels = 0
         chars = grid.chars
+        H, W = chars.shape
         for feed, y, x, text, index in drawn_text:
             _, a, b = labels_drawn[feed][index]
             label = text[:-2] if feed and text.endswith(('->', '-+')) else text
             if not feed: label = text[3:] if text.startswith('+->') else text[2:] if text.startswith('->') else text
             stub = label == text # Feeds/products on stubs (the stub touches the label)
+            lo = max(a - 1, 0)
+            hi = max(min(b + 2, W), lo)
             for j in (y - 1, y + 1):
-                if not 0 <= j < grid.height: continue
-                for i in range(a - 1, b + 2):
-                    if 0 <= i < grid.width and chars[j][i] not in (' ',):
-                        if stub and chars[j][i] in '|^v' and (i == (b if feed else a)): continue
-                        touching_labels += 1
-            for i in ((a - 1,) if feed else (b + 1,)):
-                if 0 <= i < grid.width and chars[y][i] != ' ': touching_labels += 1
+                if not 0 <= j < H: continue
+                segment = chars[j, lo:hi]
+                touching_labels += int((segment != ' ').sum())
+                if stub: # Except the stub
+                    i = (b if feed else a) - lo
+                    if 0 <= i < segment.size and segment[i] in ('|', '^', 'v'): touching_labels -= 1
+            i = a - 1 if feed else b + 1
+            if 0 <= i < W and chars[y, i] != ' ': touching_labels += 1
         text = grid.render()
         self.tags = grid.tags
         lines = text.splitlines()
@@ -1759,24 +2007,16 @@ class _Layout:
                 for y2, a2, b2 in drawn[i + 1:]:
                     if abs(y1 - y2) == 1 and a1 <= b2 and a2 <= b1: crowded += 1 # Directly above or below
         # Junctions must have a line between them
-        touching = 0
         chars = grid.chars
-        for y in range(grid.height):
-            row = chars[y]
-            below = chars[y + 1] if y + 1 < grid.height else None
-            for x in range(grid.width):
-                if row[x] != '+': continue
-                if x + 1 < width and row[x + 1] == '+': touching += 1
-                if below is not None and below[x] == '+': touching += 1
+        junction = chars == '+'
+        touching = int((junction[:, :-1] & junction[:, 1:]).sum()
+                       + (junction[:-1] & junction[1:]).sum())
         junctions = text.count('+')
         # Only spaces or '-' beside vertical lines ('|' beside '|' is counted above)
-        beside = 0
-        for y in range(grid.height):
-            row = chars[y]
-            for x in range(grid.width):
-                if row[x] != '|': continue
-                for xx in (x - 1, x + 1):
-                    if 0 <= xx < grid.width and row[xx] not in ' -|': beside += 1
+        vertical = chars == '|'
+        other = ~np.isin(chars, (' ', '-', '|'))
+        beside = int((vertical[:, 1:] & other[:, :-1]).sum()
+                     + (vertical[:, :-1] & other[:, 1:]).sum())
         # Lines between units side by side that are longer than needed
         stretch = 0
         for e, cells in paths.items():
@@ -1784,13 +2024,34 @@ class _Layout:
                 stretch += max(len(cells) - 2, 0)
         # Junctions, crossings, turns, and stretched lines count as fractions
         # of an error
-        length = sum([len(i) for i in paths.values()]) # City block length of lines
+        # Errors in the rules (layouts with any are never good enough to stop trying others)
+        self.rule_errors = (overlaps + jogs + adjacent + outside + crowded + touching + grid.collisions
+                            + beside + failed + touching_labels)
         errors = (overlaps + jogs + adjacent + outside + crowded + touching + grid.collisions + beside
-                  + 10 * failed + 0.2 * junctions + 0.3 * crossings + 0.5 * bends
-                  + 0.1 * stretch + touching_labels)
+                  + FAILED_ERROR * failed + JUNCTION_ERROR * junctions + CROSSING_ERROR * crossings
+                  + BEND_ERROR * bends + STRETCH_ERROR * stretch + touching_labels)
         height = len(lines)
         width = max([len(i) for i in lines], default=0)
-        return text, (errors, height, length, crossings, width, bends)
+        recycle_length = self.recycle_length(paths)
+        return text, (errors, recycle_length, height, crossings, width, bends)
+
+    def recycle_length(self, paths):
+        """
+        Return the length of recycle loops: the number of cells from the
+        first unit of each recycle branch (on the main line), through the
+        units of the branch, to the unit the recycle goes back to (lines and
+        units of the branch).
+        """
+        active = set(self.nodes)
+        cells = 0
+        for first, units, last, _ in self.recycle_branches:
+            chain = [i for i in (first, *units, last) if i is not None]
+            if not active.issuperset(chain): continue
+            cells += sum([n.width for n in units])
+            for a, b in zip(chain, chain[1:]):
+                for e in a.outlets:
+                    if e.dst is b and e in paths: cells += len(paths[e])
+        return cells
 
     def render(self, signs, extra, active=None):
         """
@@ -1823,6 +2084,13 @@ class _Layout:
                 n.inlets = inlets
                 n.outlets = outlets
 
+    def optimal(self, score):
+        """Return whether the last layout drawn (with the given score) is as
+        good as it can get: no errors in the rules and every recycle on its
+        shortest path by rule (at least two elbows between the first and
+        last units of its branch; crossings are better than length)."""
+        return not (self.rule_errors or self.unreached)
+
     def optimize(self):
         """
         Build the layout one branch at a time: the main line first, then each
@@ -1834,8 +2102,9 @@ class _Layout:
         lines outside recycle loops they do not enclose, failed connections,
         and label collisions; each junction counts as 0.2 errors, each crossing
         as 0.3 errors, and each turn in a recycle loop as 0.5 errors), then the
-        smallest height, then the fewest crossings, the smallest width, and the
-        fewest bends.
+        shortest recycle loops (cells from the first to the last unit of
+        recycle branches), then the smallest height, the fewest crossings,
+        the smallest width, and the fewest bends.
         """
         n_loops = self.n_loops
         default = [-1] * n_loops + [1] * (len(self.groups) - n_loops)
@@ -1862,25 +2131,73 @@ class _Layout:
         for i, group in enumerate(self.groups):
             if group: sets.setdefault(find(i), []).append(i)
         order = sorted(sets.values(), key=lambda s: min([n.order for i in s for n in self.groups[i]]))
+        def trial(*args):
+            # Render with the loss of the best trial so far as a bound (the
+            # trial stops once its loss can only be worse); return the score
+            # and whether the loss is the best the layout can do
+            self.bound = None if best is None else best[0]
+            text, score = self.render(*args)
+            self.bound = None
+            return text, score, self.optimal(score)
+        # Units of recycle branches go away from the main line on the side
+        # where no other recycle spans the same columns (up first); the other
+        # side is tried if the recycles do not reach their shortest paths
+        recycle_units = set([n for _, units, _, _ in self.recycle_branches for n in units])
+        loop_nodes = self.loop_nodes
+        spans = [] # Columns spanned by recycles on each side of the main line
+        for first, units, last, e in self.recycle_branches:
+            if not units: # Recycles between units of the main line go over it
+                spans.append((min(e.src.col, e.dst.col), max(e.src.col, e.dst.col), -1))
+            elif e.src not in loop_nodes and e.dst.col < e.src.col:
+                # The units of the branch take the first steps away from the
+                # main line; the recycle leaves the last one toward the sink
+                chosen_sides[e, 'src_port'] = 'L'
+        def direction(nodes):
+            # Away from the main line on the side where no other recycle
+            # spans the same columns (up first)
+            branches = [(first, units, last) for first, units, last, _ in self.recycle_branches
+                        if not nodes.isdisjoint(units)]
+            cols = [n.col for first, units, last in branches for n in [first, *units, last]
+                    if n is not None and n not in loop_nodes] # Units of loops are placed later
+            lo, hi = min(cols), max(cols)
+            sign = -1
+            for side in (-1, 1):
+                if not any([s == side and a <= hi and lo <= b for a, b, s in spans]):
+                    sign = side
+                    break
+            spans.append([lo, hi, sign])
+            return spans[-1]
         for members in order:
             nodes = [n for i in members for n in self.groups[i]]
             active.update(nodes)
-            first = default[members[0]]
+            span = direction(set(nodes)) if recycle_units.intersection(nodes) else None
+            first = default[members[0]] if span is None else span[2]
             options = []
+            best = None
+            optimal = False
             for sign in (first, -first):
                 for extra in (0, 1):
                     for i in members: signs[i] = sign
                     for n in nodes: self.roomy[n.order] = extra
-                    text, score = self.render(tuple(signs), spacing, active)
+                    text, score, optimal = trial(tuple(signs), spacing, active)
                     options.append(((*score, sign != first, extra), sign, extra))
+                    if best is None or score < best: best = score
+                    # As good as it can get (more room only makes it bigger)
+                    if optimal: break
+                # Recycle branches try the other side only if their recycles
+                # do not reach their shortest paths (other branches try both
+                # sides, since the other side may be smaller)
+                if optimal and span is not None: break
             score, sign, extra = min(options, key=lambda x: x[0])
             for i in members: signs[i] = sign
             for n in nodes: self.roomy[n.order] = extra
+            if span is not None: span[2] = sign
             best = score[:-2]
             # Try other sides for the streams of the new units (top instead
             # of bottom, or the left side for streams to units on the left);
             # keep those that lower the loss
             self.render(tuple(signs), spacing, active)
+            optimal = self.optimal(best)
             tries = []
             new = set(nodes)
             for e in self.internal:
@@ -1893,12 +2210,14 @@ class _Layout:
                     tries.append((e, attr, 'B' if side == 'T' else 'T'))
                     if attr == 'src_port' and m.x < n.x: tries.append((e, attr, 'L'))
             for e, attr, side in tries:
+                if optimal: break
                 key = (e, attr)
                 previous = chosen_sides.get(key)
                 chosen_sides[key] = side
-                text, score = self.render(tuple(signs), spacing, active)
+                text, score, is_optimal = trial(tuple(signs), spacing, active)
                 if score < best:
                     best = score
+                    optimal = is_optimal
                 elif previous is None:
                     del chosen_sides[key]
                 else:
@@ -1919,25 +2238,46 @@ class _Layout:
                         candidates.append((m, delta))
                 tries.extend([(n, i) for i in candidates])
             for n, candidate in tries:
+                if optimal: break
                 previous = anchors.get(n)
                 anchors[n] = candidate
-                text, score = self.render(tuple(signs), spacing, active)
+                text, score, is_optimal = trial(tuple(signs), spacing, active)
                 if score < best:
                     best = score
+                    optimal = is_optimal
                 elif previous is None:
                     del anchors[n]
                 else:
                     anchors[n] = previous
+        # Recycles between units of the main line that do not reach their
+        # shortest path over it try going under it
+        best = None
+        text, best, optimal = trial(tuple(signs), spacing)
+        for e in [] if optimal else list(self.unreached):
+            if (e.src not in active or e.dst not in active or e.src not in self.main
+                or e.dst not in self.main or e.src_port[0] != 'T' or e.dst_port[0] != 'T'): continue
+            if e not in self.unreached: continue
+            chosen_sides[e, 'src_port'] = chosen_sides[e, 'dst_port'] = 'B'
+            text, score, is_optimal = trial(tuple(signs), spacing)
+            if score < best and score[1] <= best[1]: # Crossings are better than longer recycle loops
+                best = score
+                if is_optimal: break
+            else:
+                del chosen_sides[e, 'src_port'], chosen_sides[e, 'dst_port']
         # Spacing of the whole flowsheet
         best = None
+        result = None
         for spacing in FINAL_SPACINGS:
-            text, score = self.render(tuple(signs), spacing)
-            if best is None or score < best[1]: best = (text, score, self.tags)
+            text, score, optimal = trial(tuple(signs), spacing)
+            if best is None or score < best:
+                best = score
+                result = (text, self.tags)
+                if optimal: break
         self.roomy = {}
         self.anchors = {}
         self.sides = {}
-        self.recycle_cells = best[2]
-        return best[0]
+        self.recycle_cells = result[1]
+        return result[0]
 
 
 def _stream_labels(IDs, length=8):
@@ -1972,7 +2312,7 @@ def _stream_labels(IDs, length=8):
 
 
 def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label_length=10,
-                    return_recycles=False):
+                    recycles=None):
     """
     Return an ASCII diagram of a flowsheet.
 
@@ -1980,21 +2320,27 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
     ----------
     nodes : Iterable[tuple[Hashable, str]]
         Key and name of each node. Node order should follow the
-        processing order (edges going backwards are drawn as recycles).
-    edges : Iterable[tuple[Hashable|None, int, str, int, Hashable|None]]
-        Source key, source port, name, sink port, and sink key of each edge.
-        A source of None represents a feed and a sink of None represents
-        a product. Labels are only shown for feeds and products.
+        processing order (it is kept where streams that are not recycles
+        allow).
+    edges : Iterable[tuple[Hashable|None, int, str, int, Hashable|None[, Hashable]]]
+        Source key, source port, name, sink port, sink key, and optionally
+        the stream (key) of each edge (the name by default). A source of
+        None represents a feed and a sink of None represents a product.
+        Labels are only shown for feeds and products.
     title : str, optional
         Title placed above the diagram.
     stream_label_length : int, optional
-        Maximum number of letters in feed and product labels. Defaults to 8.
+        Maximum number of letters in feed and product labels. Defaults to 10.
     unit_label_length : int, optional
         Maximum number of letters in unit labels. Defaults to 10.
-    return_recycles : bool, optional
-        Whether to also return the cells (column, row) of lines of recycle
-        streams (streams going back to upstream units), e.g. to plot them in
-        another color with `ascii_plot`. Defaults to False.
+    recycles : Iterable[Stream], optional
+        Recycle streams to keep track of (streams, or names, of edges).
+        If given (not None), it will also return the cells (column, row) of
+        recycle edges (e.g., to plot them in another color with `ascii_plot`).
+        Linear paths and cycles are found with biosteam's network tools
+        (`find_linear_and_cyclic_paths_with_recycle`); paths end at recycle
+        streams. If not given, recycles are the streams that close cycles
+        found by the network tools.
 
     Notes
     -----
@@ -2011,24 +2357,32 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
         # Unit labels have at least 2 characters (padded with spaces on the right)
         node_dct[key] = _Node(key, (unit_labels.get(name, name) or '').ljust(2), i)
     node_list = list(node_dct.values())
-    if not node_list: return (title or '', set()) if return_recycles else (title or '')
+    return_cells = recycles is not None # Only return cells of recycle lines if recycles are given
+    recycles = frozenset() if recycles is None else frozenset(recycles)
+    if not node_list: return (title or '', set()) if return_cells else (title or '')
     edge_list = []
-    pairs = set()
-    edges = list(edges)
+    pairs = {}
+    edges = [tuple(i) for i in edges]
+    keys = [i[5] if len(i) > 5 else i[2] for i in edges] # Streams
+    edges = [i[:5] for i in edges]
     labels = _stream_labels([e[2] for e in edges if (e[0] is None) != (e[4] is None)],
                             stream_label_length)
     names = [label for _, _, label, _, _ in edges]
     edges = [(src, si, labels.get(label, label) if (src is None) != (dst is None) else label, di, dst)
              for src, si, label, di, dst in edges]
-    for (src, src_index, label, dst_index, dst), name in zip(edges, names):
+    for (src, src_index, label, dst_index, dst), name, key in zip(edges, names, keys):
         src = node_dct.get(src)
         dst = node_dct.get(dst)
         if src is None and dst is None: continue
         label = label or ''
+        recycle = src is not None and dst is not None and key in recycles
         if src is not None and dst is not None:
-            if (src, dst) in pairs: continue # Parallel streams are drawn as one line
-            pairs.add((src, dst))
+            if (src, dst) in pairs: # Parallel streams are drawn as one line
+                if recycle: pairs[src, dst].recycle = True
+                continue
         e = _Edge(src, src_index, label, dst_index, dst)
+        e.recycle = recycle
+        if src is not None and dst is not None: pairs[src, dst] = e
         e.name = name or '' # Full name (restored after the layout where it fits)
         if src is not None: src.outlets.append(e)
         if dst is not None: dst.inlets.append(e)
@@ -2069,17 +2423,17 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
         layout = _Layout(section, section_edges)
         diagrams.append(layout.optimize())
         tags.append(layout.recycle_cells)
-    diagram, recycles = _pack(diagrams, tags)
+    diagram, cells = _pack(diagrams, tags)
     # Restore full names that fit now that all sections are placed
     full = {e.label: (e.name, e.src is None) for e in edge_list
             if (e.src is None) != (e.dst is None) and e.name and e.label and e.name != e.label}
     diagram, shift = _restore_full_names(diagram, full)
-    recycles = set([(x + shift, y) for x, y in recycles])
+    cells = set([(x + shift, y) for x, y in cells])
     if title:
         diagram = title + '\n\n' + diagram
         rows = title.count('\n') + 2
-        recycles = set([(x, y + rows) for x, y in recycles])
-    return (diagram, recycles) if return_recycles else diagram
+        cells = set([(x, y + rows) for x, y in cells])
+    return (diagram, cells) if return_cells else diagram
 
 
 def _restore_full_names(diagram, full):
@@ -2091,21 +2445,17 @@ def _restore_full_names(diagram, full):
     Return the diagram and the number of columns added on the left.
     """
     import re
-    lines = [list(i) for i in diagram.split('\n')]
-    if not lines: return diagram, 0
+    canvas = _canvas(diagram.split('\n'))
+    H, W = canvas.shape
     shift = 0 # Columns added on the left
-    W = max([len(i) for i in lines])
-    for row in lines: row.extend([' '] * (W - len(row)))
-    H = len(lines)
     def blank(y, x0, x1):
         if not (0 <= y < H): return True
-        return all([lines[y][x] == ' ' for x in range(max(x0, 0), min(x1, W - 1) + 1)])
+        return not (canvas[y, max(x0, 0):max(min(x1, W - 1) + 1, 0)] != ' ').any()
     for short, (name, feed) in full.items():
         extra = len(name) - len(short)
         pattern = re.compile('(?<![A-Za-z0-9_.])' + re.escape(short) + '(?![A-Za-z0-9_.])')
         done = False
-        for y in range(H):
-            line = ''.join(lines[y])
+        for y, line in enumerate(_lines(canvas)):
             for m in pattern.finditer(line):
                 x0, x1 = m.start(), m.end() - 1
                 if feed: # Grows to the left
@@ -2118,93 +2468,47 @@ def _restore_full_names(diagram, full):
                     begin = x0
                 if not (blank(y - 1, a - 1, b + 1) and blank(y + 1, a - 1, b + 1)): continue
                 if a < 0: # Shift the diagram to make room on the left
-                    for row in lines: row[:0] = [' '] * -a
+                    canvas = np.pad(canvas, ((0, 0), (-a, 0)), constant_values=' ')
                     W -= a
                     shift -= a
                     begin = 0
                 elif b > W - 1: # Make room on the right
-                    for row in lines: row.extend([' '] * (b + 1 - W))
+                    canvas = np.pad(canvas, ((0, 0), (0, b + 1 - W)), constant_values=' ')
                     W = b + 1
-                for i, c in enumerate(name): lines[y][begin + i] = c
+                canvas[y, begin:begin + len(name)] = list(name)
                 done = True
                 break
             if done: break
-    return '\n'.join([''.join(i).rstrip() for i in lines]), shift
+    return '\n'.join([i.rstrip() for i in _lines(canvas)]), shift
 
 
-def _distance_to_text(canvas, H, W):
+def _distance_to_text(canvas):
     """
     Return the squared Euclidean distance from each cell to the nearest
     non-empty cell (rows count twice as much as columns because characters
     are about twice as tall as they are wide).
     """
-    INF = float('inf')
-    # Distances along columns
-    g = [[INF] * W for _ in range(H)]
-    for x in range(W):
-        last = None
-        for y in range(H):
-            if canvas[y][x] != ' ': last = y
-            if last is not None: g[y][x] = (2 * (y - last)) ** 2
-        last = None
-        for y in range(H - 1, -1, -1):
-            if canvas[y][x] != ' ': last = y
-            if last is not None: g[y][x] = min(g[y][x], (2 * (last - y)) ** 2)
-    # Distances along rows (lower envelope of parabolas)
-    D = [[INF] * W for _ in range(H)]
-    for y in range(H):
-        f = g[y]
-        sites = [x for x in range(W) if f[x] < INF]
-        if not sites: continue
-        v = []
-        z = []
-        for q in sites:
-            while v:
-                p = v[-1]
-                s = ((f[q] + q * q) - (f[p] + p * p)) / (2 * (q - p))
-                if s <= z[-1]:
-                    v.pop(); z.pop()
-                else:
-                    break
-            if v:
-                z.append(s)
-            else:
-                z.append(-INF)
-            v.append(q)
-        z.append(INF)
-        k = 0
-        row = D[y]
-        for x in range(W):
-            while z[k + 1] < x: k += 1
-            p = v[k]
-            row[x] = (x - p) ** 2 + f[p]
-    return D
+    H, W = canvas.shape
+    used = canvas != ' '
+    rows = np.arange(H)[:, None]
+    # Distances along columns (to the nearest non-empty cell above or below)
+    above = np.maximum.accumulate(np.where(used, rows, -1), axis=0)
+    below = np.minimum.accumulate(np.where(used, rows, H)[::-1], axis=0)[::-1]
+    g = np.minimum(np.where(above >= 0, (2. * (rows - above)) ** 2, np.inf),
+                   np.where(below < H, (2. * (below - rows)) ** 2, np.inf))
+    # Distances along rows
+    columns = np.arange(W)
+    squares = (columns[:, None] - columns[None, :]) ** 2.
+    return np.array([(row[None, :] + squares).min(axis=1) for row in g]).reshape(H, W)
 
 
 def _window_minimum(values, h, w):
     """Return the minimum of each h by w window (indexed by its top left cell)."""
-    from collections import deque
-    H = len(values)
-    W = len(values[0]) if H else 0
-    rows = []
-    for row in values:
-        out = []
-        q = deque()
-        for x in range(W):
-            while q and row[q[-1]] >= row[x]: q.pop()
-            q.append(x)
-            if q[0] <= x - w: q.popleft()
-            if x >= w - 1: out.append(row[q[0]])
-        rows.append(out)
-    result = [[0] * len(rows[0]) for _ in range(max(H - h + 1, 0))] if rows and rows[0] else []
-    for x in range(len(rows[0]) if rows else 0):
-        q = deque()
-        for y in range(H):
-            while q and rows[q[-1]][x] >= rows[y][x]: q.pop()
-            q.append(y)
-            if q[0] <= y - h: q.popleft()
-            if y >= h - 1: result[y - h + 1][x] = rows[q[0]][x]
-    return result
+    from numpy.lib.stride_tricks import sliding_window_view
+    H, W = values.shape
+    if h > H or w > W: return np.zeros((max(H - h + 1, 0), max(W - w + 1, 0)))
+    values = sliding_window_view(values, w, axis=1).min(axis=2)
+    return sliding_window_view(values, h, axis=0).min(axis=2)
 
 
 def _pack(diagrams, tags):
@@ -2217,49 +2521,41 @@ def _pack(diagrams, tags):
     items = [(i.split('\n'), t) for i, t in zip(diagrams, tags) if i]
     if not items: return '', set()
     items.sort(key=lambda item: -len(item[0]) * max([len(i) for i in item[0]]))
-    canvas = [list(i) for i in items[0][0]]
+    canvas = _canvas(items[0][0])
     placed = set(items[0][1])
     for block, block_tags in items[1:]:
-        H = len(canvas)
-        W = max([len(i) for i in canvas])
-        for row in canvas: row.extend([' '] * (W - len(row)))
-        h = len(block)
-        w = max([len(i) for i in block])
-        # Prefix sums of occupied cells
-        S = [[0] * (W + 1) for _ in range(H + 1)]
-        for y in range(H):
-            row = canvas[y]
-            Sy = S[y + 1]
-            Sp = S[y]
-            total = 0
-            for x in range(W):
-                total += row[x] != ' '
-                Sy[x + 1] = Sp[x + 1] + total
-        def empty(y0, x0, y1, x1): # Inclusive bounds clipped to the canvas
-            y0 = max(y0, 0); x0 = max(x0, 0); y1 = min(y1, H - 1); x1 = min(x1, W - 1)
-            if y0 > y1 or x0 > x1: return True
-            return S[y1 + 1][x1 + 1] - S[y0][x1 + 1] - S[y1 + 1][x0] + S[y0][x0] == 0
-        # Among the places that fit, use the one farthest from anything else
-        distance = _distance_to_text(canvas, H, W)
-        clearance = _window_minimum(distance, h, w)
+        H, W = canvas.shape
+        block = _canvas(block)
+        h, w = block.shape
         position = None
-        best = -1
-        for y in range(H - h + 1):
-            for x in range(W - w + 1):
-                if clearance[y][x] > best and empty(y - 1, x - 2, y + h, x + w + 1):
-                    best = clearance[y][x]
-                    position = (y, x)
+        if h <= H and w <= W:
+            # Places with a blank row above and below and two spaces on each
+            # side (from prefix sums of non-empty cells)
+            S = np.zeros((H + 1, W + 1), dtype=int)
+            S[1:, 1:] = (canvas != ' ').cumsum(axis=0).cumsum(axis=1)
+            y = np.arange(H - h + 1)[:, None]
+            x = np.arange(W - w + 1)[None, :]
+            y0 = np.maximum(y - 1, 0); y1 = np.minimum(y + h, H - 1) + 1
+            x0 = np.maximum(x - 2, 0); x1 = np.minimum(x + w + 1, W - 1) + 1
+            empty = S[y1, x1] - S[y0, x1] - S[y1, x0] + S[y0, x0] == 0
+            # Among the places that fit, use the one farthest from anything else
+            clearance = _window_minimum(_distance_to_text(canvas), h, w)
+            clearance = np.where(empty, clearance, -1)
+            index = int(clearance.argmax())
+            if clearance.flat[index] > -1: position = divmod(index, clearance.shape[1])
         if position:
             y, x = position
-            for i, line in enumerate(block):
-                for j, c in enumerate(line):
-                    if c != ' ': canvas[y + i][x + j] = c
+            region = canvas[y:y + h, x:x + w]
+            np.copyto(region, block, where=block != ' ')
         else:
-            canvas.append([])
-            y, x = len(canvas), 0
-            canvas.extend([list(i) for i in block])
+            y, x = H + 1, 0
+            W = max(W, w)
+            canvas = np.concatenate([
+                np.pad(canvas, ((0, 1), (0, W - canvas.shape[1])), constant_values=' '),
+                np.pad(block, ((0, 0), (0, W - w)), constant_values=' '),
+            ])
         placed.update([(x + j, y + i) for j, i in block_tags])
-    return '\n'.join([''.join(i).rstrip() for i in canvas]), placed
+    return '\n'.join([i.rstrip() for i in _lines(canvas)]), placed
 
 
 # %% Plots of ASCII flowsheets (matplotlib is only imported when needed)
@@ -2282,28 +2578,24 @@ def _ascii_kinds(text):
     rows = text.split('\n')
     W = max([len(i) for i in rows], default=0)
     rows = [i.ljust(W) for i in rows]
-    H = len(rows)
-    kind = [[None] * W for i in range(H)]
+    chars = _canvas(rows, W)
+    kind = np.full(chars.shape, 'label', dtype='<U5')
+    kind[chars == ' '] = 'empty'
+    kind[np.isin(chars, ('-', '|', '+'))] = 'line'
+    kind[np.isin(chars, ('<', '>', '^'))] = 'arrow'
+    # A 'v' is an arrow unless it is part of a word
+    word = np.char.isalnum(chars) | np.isin(chars, ('_', '.'))
+    beside = np.zeros_like(word)
+    beside[:, 1:] |= word[:, :-1]
+    beside[:, :-1] |= word[:, 1:]
+    kind[(chars == 'v') & ~beside] = 'arrow'
     units = []
     for y, row in enumerate(rows):
         for m in re.finditer(r'\[[^\[\]]*\]', row):
             x0, x1 = m.start(), m.end() - 1
             units.append((m.group()[1:-1], x0, x1, y))
-            for x in range(x0, x1 + 1): kind[y][x] = 'unit'
-    def char(x, y):
-        return rows[y][x] if 0 <= y < H and 0 <= x < W else ' '
-    def word(c):
-        return c.isalnum() or c in '_.'
-    for y in range(H):
-        for x in range(W):
-            if kind[y][x]: continue
-            c = rows[y][x]
-            if c == ' ': kind[y][x] = 'empty'
-            elif c in '-|+': kind[y][x] = 'line'
-            elif c in '<>^': kind[y][x] = 'arrow'
-            elif c == 'v' and not (word(char(x - 1, y)) or word(char(x + 1, y))): kind[y][x] = 'arrow'
-            else: kind[y][x] = 'label'
-    return rows, kind, units
+            kind[y, x0:x1 + 1] = 'unit'
+    return rows, kind.tolist(), units
 
 
 def ascii_color(text, recycles=None, color='black', stream_color=None,
@@ -2320,7 +2612,7 @@ def ascii_color(text, recycles=None, color='black', stream_color=None,
         ASCII flowsheet (e.g., from `ascii_flowsheet`).
     recycles : Collection[tuple[int, int]], optional
         Cells (column, row) of lines of recycle streams (e.g., from
-        `ascii_flowsheet` with `return_recycles=True`), shown in
+        `ascii_flowsheet` with `recycles` given), shown in
         `recycle_color`.
     color : str, optional
         Color of feed and product labels (and of lines and units if
@@ -2419,7 +2711,7 @@ def ascii_shapes(text, recycles=None):
         ASCII flowsheet.
     recycles : Collection[tuple[int, int]], optional
         Cells (column, row) of lines of recycle streams (e.g., from
-        `ascii_flowsheet` with `return_recycles=True`).
+        `ascii_flowsheet` with `recycles` given).
 
     Returns
     -------
@@ -2608,7 +2900,7 @@ def ascii_plot(text, title=None, ax=None, width=0.09, color='black', background=
         Color of unit labels. Defaults to `color`.
     recycles : Collection[tuple[int, int]], optional
         Cells (column, row) of lines of recycle streams (e.g., from
-        `ascii_flowsheet` with `return_recycles=True`), drawn in
+        `ascii_flowsheet` with `recycles` given), drawn in
         `recycle_color`.
     recycle_color : str, optional
         Color of recycle streams. Defaults to '#f1777f' (as in graphviz
@@ -2739,11 +3031,12 @@ def _edges_from_connections(connections, units):
             source if has_source else None, source_index,
             _stream_label(stream),
             sink_index, sink if has_sink else None,
+            stream,
         ))
     return edges
 
 def ascii_from_units(units, streams=None, title=None, unit_label_length=10, stream_label_length=8,
-                     return_recycles=False):
+                     recycles=None):
     """Return an ASCII diagram of the given units."""
     from biosteam.digraph.digraph import get_all_connections
     from biosteam.utils.piping import ignore_docking_warnings
@@ -2761,10 +3054,10 @@ def ascii_from_units(units, streams=None, title=None, unit_label_length=10, stre
     nodes = [(u, u.ID) for u in units]
     edges = _edges_from_connections(connections, unit_set)
     return ascii_flowsheet(nodes, edges, title, stream_label_length, unit_label_length,
-                           return_recycles)
+                           recycles)
 
 def ascii_surface(path, title=None, unit_label_length=10, stream_label_length=8,
-                  return_recycles=False):
+                  recycles=None):
     """Return an ASCII diagram where subsystems are drawn as single units."""
     import biosteam as bst
     from biosteam.digraph.digraph import extend_surface_units, has_path
@@ -2789,14 +3082,14 @@ def ascii_surface(path, title=None, unit_label_length=10, stream_label_length=8,
         return ascii_from_units(surface_units, title=title,
                                 unit_label_length=unit_label_length,
                                 stream_label_length=stream_label_length,
-                                return_recycles=return_recycles)
+                                recycles=recycles)
     finally:
         for u, ins, outs in old_unit_connections:
             u._ins[:] = ins
             u._outs[:] = outs
 
 def ascii_minimal(ID, units, streams, title=None, stream_label_length=8, unit_label_length=10,
-                  return_recycles=False):
+                  recycles=None):
     """Return an ASCII diagram of the system as a single unit."""
     import biosteam as bst
     from biosteam.digraph.digraph import get_section_inlets_and_outlets
@@ -2807,7 +3100,7 @@ def ascii_minimal(ID, units, streams, title=None, stream_label_length=8, unit_la
         outs = [i for i in outs if not i.isempty()]
     key = object()
     nodes = [(key, ID or 'system')]
-    edges = [(None, 0, _stream_label(s), i, key) for i, s in enumerate(ins)]
-    edges += [(key, i, _stream_label(s), 0, None) for i, s in enumerate(outs)]
+    edges = [(None, 0, _stream_label(s), i, key, s) for i, s in enumerate(ins)]
+    edges += [(key, i, _stream_label(s), 0, None, s) for i, s in enumerate(outs)]
     return ascii_flowsheet(nodes, edges, title, stream_label_length, unit_label_length,
-                           return_recycles)
+                           recycles)

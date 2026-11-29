@@ -402,8 +402,7 @@ Stream.get_connection = _stream_get_connection
 
 # %% Special network configuration
 
-#: Outlet ports of streams marked as disjunctions.
-disjunctions = []
+from .network import disjunctions
 
 def mark_disjunction(stream):
     """Mark stream as deterministic after a linear flowsheet simulation.

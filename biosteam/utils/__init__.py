@@ -12,6 +12,7 @@ from . import (
     patches,
     timer,
     piping,
+    network,
     stream_link_options,
     functors,
     scope,

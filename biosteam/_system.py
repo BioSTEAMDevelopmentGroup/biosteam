@@ -54,6 +54,9 @@ import os
 import openpyxl
 import thermosteam as tmo
 from itertools import product
+from biosteam.digraph.ascii import (
+    ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color
+)
 if TYPE_CHECKING: 
     from ._tea import TEA
     from .evaluation import Response
@@ -2269,39 +2272,34 @@ class System:
         with self.stage_configuration(aggregated=False) as conf:
             return digraph_from_units(conf.stages, conf.streams, **graph_attrs)
 
-    def _ascii_diagram(self, kind, file, format, display, title, facilities,
-                       unit_label_length, stream_label_length):
-        from biosteam.digraph.ascii import (
-            ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color
-        )
+    def _ascii_diagram(self, kind, file, format, display, facilities):
         # 'ascii' or 'ascii-txt': text (printed or saved as txt); 'ascii-plt':
         # matplotlib plot (shown or saved as png); 'ascii-png' or 'ascii-svg':
         # matplotlib plot (shown or saved as png or svg)
         output = format[len('ascii-'):] if format.startswith('ascii-') else 'txt'
-        if output == 'tx': output = 'txt'
         if output not in ('txt', 'plt', 'png', 'svg'):
             raise ValueError("ASCII diagram format must be one of the following: "
                              "'ascii', 'ascii-txt', 'ascii-plt', 'ascii-png', or 'ascii-svg'")
-        notfacility = lambda i: not isinstance(i, bst.Facility)
-        lengths = dict(unit_label_length=unit_label_length,
-                       stream_label_length=stream_label_length,
-                       return_recycles=True)
-        if kind == 0 or kind == 'cluster' or kind == 1 or kind == 'thorough':
+        recycles = None # Cells of recycle lines (only for kinds that track recycles)
+        if kind == 0 or kind == 'cluster':
             units = self.unit_path
-            if not facilities: units = [i for i in units if notfacility(i)]
-            text, recycles = ascii_from_units(units, self.streams, **lengths)
+            text = ascii_from_units(units, self.streams)
+        elif kind == 1 or kind == 'thorough':
+            units = self.unit_path
+            text, recycles = ascii_from_units(
+                units, self.streams, recycles=self.get_all_recycles(),
+            )
         elif kind == 2 or kind == 'surface':
             path = self._path
             if facilities: path = [*path, *self._facilities]
-            else: path = [i for i in path if notfacility(i)]
-            text, recycles = ascii_surface(path, **lengths)
+            text = ascii_surface(path)
         elif kind == 3 or kind == 'minimal':
             units = self.units
-            if not facilities: units = [i for i in units if notfacility(i)]
-            text, recycles = ascii_minimal(self.ID, units, self.streams, **lengths)
+            if not facilities: units = [i for i in units if not isinstance(i, bst.Facility)]
+            text = ascii_minimal(self.ID, units, self.streams)
         elif kind == 4 or kind == 'stage':
             with self.stage_configuration(aggregated=False) as conf:
-                text, recycles = ascii_from_units(conf.stages, conf.streams, **lengths)
+                text = ascii_from_units(conf.stages, conf.streams)
         else:
             raise ValueError("kind must be one of the following: "
                              "0 or 'cluster', 1 or 'thorough', 2 or 'surface', "
@@ -2310,7 +2308,6 @@ class System:
             file += '.' + ('png' if output == 'plt' else output)
         if output == 'txt' and (file or not display):
             text = text.replace('_', ' ') # Underscores are shown as spaces
-            if title: text = title + '\n\n' + text
             if file:
                 with open(file, 'w', encoding='utf-8') as f: f.write(text + '\n')
             else:
@@ -2342,16 +2339,12 @@ class System:
                           unit_color=mixed(preferences.unit_color),
                           recycles=recycles)
             periphery = preferred('unit_periphery_color')
-            if kind != 0 and kind !='cluster':
-                colors['recycle_color'] = colors['stream_color']
             if output == 'txt': # Printed with colors (underscores are shown as spaces)
-                print(ascii_color(text, bracket_color=periphery, background=background,
-                                  title=title, **colors))
+                print(ascii_color(text, bracket_color=periphery, background=background, **colors))
                 return
             import matplotlib.pyplot as plt
             # Units are drawn as boxes (in place of brackets)
-            fig = ascii_plot(text, title, background=background,
-                             unit_periphery_color=periphery, **colors)
+            fig = ascii_plot(text, background=background, unit_periphery_color=periphery, **colors)
             if file:
                 fig.savefig(file, bbox_inches='tight', facecolor=fig.get_facecolor(), dpi=fig.dpi)
                 plt.close(fig)
@@ -2363,9 +2356,9 @@ class System:
     def diagram(self, kind: Optional[int|str]=None, file: Optional[str]=None,
                 format: Optional[str]=None, display: Optional[bool]=True,
                 number: Optional[bool]=None, profile: Optional[bool]=None,
-                label: Optional[bool]=None, title: Optional[str]=None,
-                auxiliaries: Optional[bool]=None, facilities: Optional[bool]=True,
-                unit_label_length: Optional[int]=10, stream_label_length: Optional[int]=8,
+                label: Optional[bool]=None, 
+                auxiliaries: Optional[bool]=None, 
+                facilities: Optional[bool]=True,
                 **graph_attrs):
         """
         Display a `Graphviz <https://pypi.org/project/graphviz/>`__ diagram of
@@ -2408,23 +2401,13 @@ class System:
             Whether to label the ID of streams with sources and sinks.
         auxiliaries:
             Whether to include auxiliary units.
-        unit_label_length :
-            Maximum number of letters in unit labels (only for ASCII diagrams).
-        stream_label_length :
-            Maximum number of letters in feed and product labels (only for
-            ASCII diagrams). Units and streams are labeled by the first
-            letters of their ID followed by any digits in their ID; repeated
-            labels are distinguished with numbers.
         
         """
         self._load_configuration()
         if kind is None: kind = 1
         ascii_format = format or bst.preferences.graphviz_format
         if isinstance(ascii_format, str) and (ascii_format == 'ascii' or ascii_format.startswith('ascii-')):
-            return self._ascii_diagram(kind, file, ascii_format, display, title, facilities,
-                                       unit_label_length, stream_label_length)
-        if title is None: title = ''
-        graph_attrs['label'] = title
+            return self._ascii_diagram(kind, file, ascii_format, display, facilities)
         if auxiliaries is not None: graph_attrs['auxiliaries'] = auxiliaries 
         preferences = bst.preferences
         with preferences.temporary():
@@ -2467,7 +2450,7 @@ class System:
                 graphviz_format = preferences.graphviz_format
                 fallback = lambda: self._ascii_diagram(
                     kind, file, 'ascii-' + graphviz_format if graphviz_format in ('png', 'svg') else 'ascii-plt',
-                    display, title, facilities, unit_label_length, stream_label_length
+                    display, facilities
                 )
                 finalize_digraph(f, file, format, height, fallback)
             else:

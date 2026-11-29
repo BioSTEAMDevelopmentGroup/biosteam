@@ -719,10 +719,7 @@ def test_network_methods():
     net = bst.Network([P1])
     net._append_network(bst.Network([M1, S1], recycle=recycle))
     assert isinstance(net.path[-1], bst.Network)
-    net = bst.Network([S1, P1, M1])
-    net.sort_without_recycle(set())
-    assert net.path.index(P1) < net.path.index(M1)
-    
+
 def test_flowsheet_methods():
     F = bst.F
     F.set_flowsheet('flowsheet_methods_coverage')
