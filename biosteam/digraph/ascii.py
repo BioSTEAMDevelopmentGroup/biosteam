@@ -30,7 +30,7 @@ both a source and a sink are drawn without labels. ASCII flowsheets can also
 be plotted with matplotlib, with lines drawn from unit to unit (see
 `ascii_plot`).
 
-The layout is inspired by graphviz's layered drawing:
+The layout is created as follows:
 
 1. The longest chain of units along the system path (the main line) is
    placed on one row, left to right.
@@ -1971,7 +1971,7 @@ def _stream_labels(IDs, length=8):
     return labels
 
 
-def ascii_flowsheet(nodes, edges, title=None, stream_label_length=8, unit_label_length=10,
+def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label_length=10,
                     return_recycles=False):
     """
     Return an ASCII diagram of a flowsheet.
