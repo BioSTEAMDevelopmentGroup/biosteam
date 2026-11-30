@@ -202,7 +202,7 @@ class MultiEffectEvaporator(Unit):
     """
     line = 'Multi-effect evaporator'
     vacuum_system_preference = 'Liquid-ring pump'
-    auxiliary_unit_names = ('condenser', 'mixer', 'vacuum_system', 'evaporators')
+    auxiliary_unit_names = ('condenser', 'mixer', 'vacuum_system', 'evaporators', 'heat_integration')
     _units = {'Area': 'm^2',
               'Volume': 'm^3'}
     _F_BM_default = {'Evaporators': 2.45,
@@ -249,11 +249,12 @@ class MultiEffectEvaporator(Unit):
         self._reload_components = True
         self._V_definition = V_definition
 
-    def _init(self, P, flash=True, chemical='7732-18-5'):
+    def _init(self, P, flash=True, chemical='7732-18-5', full_heat_integration=False):
         self.P = P #: tuple[float] Pressures describing each evaporator (Pa).
         self.flash = flash #: [bool] Whether to perform a flash calculation to account for volatile components.
         self._V_first_effect = None
         self.chemical = chemical
+        self.full_heat_integration = full_heat_integration
         
     def reset_cache(self, isdynamic=None):
         self._reload_components = True
@@ -261,36 +262,73 @@ class MultiEffectEvaporator(Unit):
     def _load_components(self):
         P = self.P
         self._N_evap = n = len(P) # Number of evaporators
-        self.evaporators = []
-        if self.flash:
+        self.evaporators = evaporators = []
+        self.heat_integration = heat_integration = []
+        if self.full_heat_integration:
+            final_outlet = bst.Stream('.feed')
             evaporator = self.auxiliary(
-                'evaporators', Flash,
+                'evaporators', Flash if self.flash else Evaporator,
+                ins=final_outlet, 
+                outs=(None, None), P=P[0],
+            )
+            for i in range(1, n):
+                evaporator = self.auxiliary(
+                    'evaporators', Evaporator, 
+                    # Put liquid first, then vapor side stream
+                    ins=(evaporator.outs[1], evaporator.outs[0]), 
+                    outs=(None, self.outs[0] if i == n-1 else None, None), 
+                    P=P[i], chemical=self.chemical,
+                )
+            feed = self.ins[0]
+            hot_out = evaporators[-1].outs[0]
+            hx = self.auxiliary(
+                'heat_integration', bst.HXprocess,
+                ins=[feed, hot_out], outs=['.feed', '.outlet']
+            )
+            feed = hx.outs[0]
+            for i in range(n-1, 0, -1):
+                hot_out = self.evaporators[i].outs[2]
+                if i == 1:
+                    new_feed = final_outlet
+                else:
+                    new_feed = bst.Stream('.feed')
+                hx = self.auxiliary(
+                    'heat_integration', bst.HXprocess, 
+                    ins=[feed, hot_out], outs=[new_feed, '.outlet'],
+                )
+                feed = new_feed
+            condenser = self.auxiliary(
+                'condenser', HXutility, ins=heat_integration[0].outs[1],
+                outs=[None], V=0, cool_only=True
+            )
+            mixer = self.auxiliary(
+                'mixer', Mixer, 
+                ins=[condenser.outs[0], *[i.outs[1] for i in heat_integration[1:]]], 
+                outs=self.outs[1]
+            )
+            for i in (*evaporators, *heat_integration, condenser, mixer): i._setup()
+        else:
+            evaporator = self.auxiliary(
+                'evaporators', Flash if self.flash else Evaporator,
                 ins=self.ins, 
                 outs=(None, self.outs[0] if n == 1 else None), P=P[0],
             )
-        else:
-            evaporator = self.auxiliary(
-                'evaporators', Evaporator,
-                ins=self.ins,
-                outs=(None, self.outs[0] if n == 1 else None), P=P[0],
-                chemical=self.chemical,
+            for i in range(1, n):
+                evaporator = self.auxiliary(
+                    'evaporators', Evaporator, 
+                    # Put liquid first, then vapor side stream
+                    ins=(evaporator.outs[1], evaporator.outs[0]), 
+                    outs=(None, self.outs[0] if i == n-1 else None, None), 
+                    P=P[i], chemical=self.chemical,
+                )
+            condenser = self.auxiliary(
+                'condenser', HXutility, ins=evaporator.outs[0], outs=[None], V=0
             )
-        for i in range(1, n):
-            evaporator = self.auxiliary(
-                'evaporators', Evaporator, 
-                # Put liquid first, then vapor side stream
-                ins=(evaporator.outs[1], evaporator.outs[0]), 
-                outs=(None, self.outs[0] if i == n-1 else None, None), 
-                P=P[i], chemical=self.chemical,
+            self.auxiliary(
+                'mixer', Mixer, 
+                ins=[condenser.outs[0], *[i.outs[2] for i in evaporators[1:]]], 
+                outs=self.outs[1]
             )
-        condenser = self.auxiliary(
-            'condenser', HXutility, ins=evaporator.outs[0], outs=[None], V=0
-        )
-        self.auxiliary(
-            'mixer', Mixer, 
-            ins=[condenser.outs[0], *[i.outs[2] for i in self.evaporators[1:]]], 
-            outs=self.outs[1]
-        )
         
     def _V_overall(self, V_first_effect):
         first_evaporator, *other_evaporators = self.evaporators
@@ -309,7 +347,9 @@ class MultiEffectEvaporator(Unit):
                 Hvap = first_evaporator.Hvap * first_evaporator.ins[0].imol[chemical]
                 Q = V_first_effect * Hvap 
             first_evaporator.Q = Q
-            
+        
+        if self.full_heat_integration:
+            first_evaporator.ins[0].copy_like(self.ins[0])
         first_evaporator._run()
         for evap in other_evaporators: evap._run()
         evaporated = self.evaporators[-1].outs[1]
@@ -357,6 +397,9 @@ class MultiEffectEvaporator(Unit):
         condenser = self.condenser
         mixer = self.mixer
         last_evaporator = evaporators[-1]
+        if self.full_heat_integration:
+            for i in self.heat_integration: i._run()
+            evaporators[0]._run() # Update duty
     
         # Condense vapor from last effector
         condenser._run()
