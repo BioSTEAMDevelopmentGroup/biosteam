@@ -147,13 +147,13 @@ def test_too_many_feeds():
         ('M1', 0, 'product', 0, None),
     ]
     assert_flowsheet(nodes, edges, """
-feed1-+
+feed1--
       |
 feed2-+>[M1]->product
       |
 feed3-+
       |
-feed4-+
+feed4--
 """)
 
 def test_too_many_products():
@@ -173,7 +173,7 @@ feed->[S1]+->product1
           |
           +->product3
           |
-          +->product4
+          -->product4
 """)
 
 def test_unconnected_sections():
@@ -515,7 +515,7 @@ def test_recycle_to_same_unit():
        v  |
 feed->[ST]+->vapor
           |
-          +->liquid
+          -->liquid
 """)
 
 def test_recycle_through_unit_with_side_feed():
@@ -596,6 +596,53 @@ feed->[S1]-->[M1]->[O1]->[R1]->[X1]->[G1]->product
        ^            |
        |            v
       [B1]<-[H1]<--[F1]
+""")
+
+def test_connectors_before_extensions():
+    """A stream between units on opposite sides of the main line ([R1] above,
+    [S1] below) is split between connectors ([R1]->[S1*] and [R1*]->[S1])
+    instead of extending streams of the main line so the line can cross it
+    (connectors take priority over extensions). Lines of any length are
+    better than connectors ([S1]->[S2] goes around the end of the main line).
+    Combines: units in series, recycle through many units, overlapping
+    recycles."""
+    nodes = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'M9', 'R1', 'S1', 'R2', 'S2']
+    edges = [
+        (None, 0, 'feed', 0, 'M1'),
+        ('M1', 0, '', 0, 'M2'),
+        ('M2', 0, '', 0, 'M3'),
+        ('M3', 0, '', 0, 'M4'),
+        ('M4', 0, '', 0, 'M5'),
+        ('M5', 0, '', 0, 'M6'),
+        ('M6', 0, '', 0, 'M7'),
+        ('M7', 0, '', 0, 'M8'),
+        ('M8', 0, '', 0, 'M9'),
+        ('M9', 0, 'product', 0, None),
+        ('M6', 1, '', 0, 'R1'),
+        ('R1', 0, '', 0, 'S1'),
+        ('S1', 0, '', 1, 'M2'),
+        ('R1', 1, 'purge', 0, None),
+        ('M7', 1, '', 0, 'R2'),
+        ('R2', 0, '', 0, 'S2'),
+        ('S2', 0, '', 1, 'M3'),
+        ('S1', 1, '', 1, 'S2'),
+    ]
+    assert_flowsheet(nodes, edges, """
+                   --------------------------------------
+                   |                                    |
+                   |               [S1*]                |
+                   |                 ^                  |
+                   |                 |           [R2]->[S2]
+                   |                [R1]->purge   ^     ^
+                   |                 ^            |     |
+                   |                 |     --------     -------------
+                   v                 |     |                        |
+feed->[M1]->[M2]->[M3]->[M4]->[M5]->[M6]->[M7]->[M8]->[M9]->product |
+             ^                                                      |
+             |                                                      |
+             ---------------------------[S1]<-[R1*]                 |
+                                         |                          |
+                                         ----------------------------
 """)
 
 def test_sugarcane_biorefinery():
@@ -697,31 +744,188 @@ def test_sugarcane_biorefinery():
         ('PWC', 2, 's56', None, None),
     ]
     assert_flowsheet(nodes, edges, """
-                             imbibition_water                                                       -----------------------[P203]
-                                            |                                                       |                       ^
-                                            v                                                       |                       |
+                             imbibition_water                                                       ------------------------[P203]
+                                            |                                                       |                        ^
+                                            v                                                       |                        |
                                     -------[M201]                                                   |      rvf_wash_water->[C202]->filter_cake                                  ---------------[S302]->yeast            -------[P302]   -------------------------
                                     |       ^                                                       |                       ^                                                   |               ^                       |       ^       |                       |
                                     v       |                                                       v                       |                                                   v               |                       v       |       v                       |
 sugarcane->[U101]->[U102]->[U103]->[U201]->[S201]->[T202]->[H201]->[T203]->[P201]->[T205]->[P202]->[M202]->[H202]->[T206]->[C201]->[S202]----->[F301]->[P306]->[M301]->[H301]->[R301]->[T301]->[C301]->[M302]->[P301]->[H302]->[D302]->[M303]->[D303]->[H303]->[U301]->[H304]->[T302]->[P304]->[M304]->[T304]->ethanol
                     |               |                               ^               ^                               ^               |           |               ^               |                       ^               |                       |                                               ^
-                    v               |                               |               |                               |               v           |               |               |                       |               v                    ---|--------                                       |
-                    s3              |                           H3PO4        lime->[T204]                     polymer               fiberfines  |  dilution_water               |                       |               vinasse              |  |       |                  denaturant->[T303]->[P305]
-                                    v                                                                                                           |                               |                       |                                    |  v       v
-                                   [U202]->[M401]->[BT]+->emissions                                                                             |                               v                       |                                    | [P303]->[M305]->[PWC]+->s54
-                                                    ^  |                                                                                        |             stripping_water->[D301]->vent             |                                    |                  ^   |
-                                                    |  +->rejected_water_and_blowdown                                                           |                               |                       |                                    |                  |   +->s55
-                                                s49-+  |                                                                                        |                               -------------------------                                    |              s52-+   |
-                                                    |  +->ash_disposal                                                                          |                                                                                            |                  |   +->s56
-                                boiler_makeup_water-+                                                                                           ----------------------------------------------------------------------------------------------  makeup_RO_water-+
+                    v               |                               |               |                               |               v           |               |               |                       |               v        ---------------|--------                                       |
+                    s3              |                           H3PO4        lime->[T204]                     polymer               fiberfines  |  dilution_water               |                       |               vinasse  |              |       |                  denaturant->[T303]->[P305]
+                                    v                                                                                                           |                               |                       |                        |              v       v
+                                   [U202]->[M401]->[BT]+->emissions                                                                             |                               |  ----------------------                        |             [P303]->[M305]->[PWC]+->s54
+                                                    ^  |                                                                                        |                               v  |                                             |                              ^   |
+                                                    |  +->rejected_water_and_blowdown                                                           |             stripping_water->[D301]->vent                                      |                              |   +->s55
+                                                s49-+  |                                                                                        |                                                                                |                          s52-+   |
+                                                    |  -->ash_disposal                                                                          ----------------------------------------------------------------------------------                              |   -->s56
+                                boiler_makeup_water-+                                                                                                                                                                                           makeup_RO_water-+
                                                     |                                                                                                                                                                                                           |
-                                        natural_gas-+                                                                 cooling_tower_evaporation                                                                                                             s53-+
-                                                    |                                                                 ^
-                                                s50-+                                                                 |
-                                                    |                                      [HXN]  [CWP] coolingtow1->[CT]->cooling_tower_blowdown
-                                                s51-+                                                                 ^
-                                                    |                                                                 |
-                                                   -+                                           cooling_tower_chemicals
+                                        natural_gas-+                                                           cooling_tower_evaporation                                                                                                                   s53--
+                                                    |                                                           ^
+                                                s50-+                                                           |
+                                                    |                              cooling_tower_makeup_water->[CT]->cooling_tower_blowdown
+                                                s51-+                                                           ^
+                                                    |                                                           |
+                                                   --                                     cooling_tower_chemicals                                                                                                                                                                                         [HXN]  [CWP]
+""")
+
+def test_corn_biorefinery():
+    """Combines all features: the structure of the corn-to-ethanol biorefinery
+    in biorefineries.corn (biosteam is not loaded)."""
+    nodes = ['MH101', 'V102', 'MH103', 'M104', 'V105', 'W106', 'V107', 'V403', 'P404', 'V317', 'P318', 'V301', 'P302', 'V319', 'P320', 'V303', 'P304', 'V305', 'V307', 'P311', 'E312', 'E313', 'V314', 'P308', 'HX101', 'V310', 'E316', 'V321', 'P322', 'E401', 'E402', 'V405', 'P406', 'MX', 'P407', 'V412', 'PX', 'P301', 'E413', 'T501', 'P502', 'V601', 'P602', 'C603', 'S1', 'V605', 'P606', 'Ev607', 'C603_2', 'MH604', 'MX6', 'D610', 'MH612', 'X611', 'MX3', 'T503_T507', 'HX500', 'X504', 'HX501', 'V511', 'P512', 'V509', 'P510', 'MX4', 'V513', 'P508', 'V409', 'P410', 'MX5', 'other_facilities', 'T608']
+    edges = [
+        (None, None, 'corn', 0, 'MH101'),
+        ('MH101', 0, 's1', 0, 'V102'),
+        ('V102', 0, 's2', 0, 'MH103'),
+        ('MH103', 0, 's3', 0, 'M104'),
+        ('MH103', 1, 's4', None, None),
+        ('M104', 0, 's5', 0, 'V105'),
+        ('V105', 0, 's6', 0, 'W106'),
+        ('W106', 0, 's7', 0, 'V107'),
+        ('V107', 0, 's8', 0, 'V307'),
+        (None, None, 'yeast', 0, 'V403'),
+        ('V403', 0, 's34', 0, 'P404'),
+        ('P404', 0, 's35', 1, 'V405'),
+        (None, None, 'gluco_amylase', 0, 'V317'),
+        ('V317', 0, 's25', 0, 'P318'),
+        ('P318', 0, 's26', 0, 'V321'),
+        (None, None, 'alpha_amylase', 0, 'V301'),
+        ('V301', 0, 's9', 0, 'P302'),
+        ('P302', 0, 's10', 1, 'V307'),
+        (None, None, 'sulfuric_acid', 0, 'V319'),
+        ('V319', 0, 's27', 0, 'P320'),
+        ('P320', 0, 's28', 1, 'V321'),
+        (None, None, 'ammonia', 0, 'V303'),
+        ('V303', 0, 's11', 0, 'P304'),
+        ('P304', 0, 's12', 2, 'V307'),
+        (None, None, 'lime', 0, 'V305'),
+        ('V305', 0, 's13', 3, 'V307'),
+        (None, None, 'recycled_process_water', 4, 'V307'),
+        ('S1', 0, 'backwater', 5, 'V307'),
+        ('V307', 0, 's14', 0, 'P311'),
+        ('P311', 0, 's15', 0, 'E312'),
+        ('P308', 0, 's20', 1, 'E312'),
+        ('E312', 0, 's16', 0, 'E313'),
+        ('E312', 1, 's17', 0, 'HX101'),
+        (None, None, 'steam', 1, 'E313'),
+        ('E313', 0, 's18', 0, 'V314'),
+        ('V314', 0, 's19', 0, 'P308'),
+        ('HX101', 0, 's21', 0, 'V310'),
+        ('V310', 0, 's22', 0, 'E316'),
+        ('P407', 0, 's38', 1, 'E316'),
+        ('E316', 0, 's23', 2, 'V321'),
+        ('E316', 1, 's24', 0, 'V412'),
+        ('V321', 0, 's29', 0, 'P322'),
+        ('P322', 0, 's30', 0, 'E401'),
+        ('MX', 0, 's44', 1, 'E401'),
+        ('E401', 0, 's31', 0, 'E402'),
+        ('E401', 1, 's32', 0, 'P407'),
+        ('E402', 0, 's33', 0, 'V405'),
+        ('V405', 0, 'CO2', 1, 'V409'),
+        ('V405', 1, 's36', 0, 'P406'),
+        ('P406', 0, 's37', 0, 'MX'),
+        ('V412', 0, 's39', 0, 'PX'),
+        ('PX', 0, 's40', 0, 'P301'),
+        ('P301', 0, 's45', 0, 'E413'),
+        ('P502', 0, 's47', 1, 'E413'),
+        ('E413', 0, 's48', 0, 'T501'),
+        ('E413', 1, 'stillage', 0, 'V601'),
+        ('T501', 0, 'distilled_beer', 0, 'MX3'),
+        ('T501', 1, 's46', 0, 'P502'),
+        ('V601', 0, 's61', 0, 'P602'),
+        ('P602', 0, 's62', 0, 'C603'),
+        ('C603', 0, 's63', 0, 'MH604'),
+        ('C603', 1, 's64', 0, 'S1'),
+        ('S1', 1, 's66', 0, 'V605'),
+        ('V605', 0, 's67', 0, 'P606'),
+        ('P606', 0, 's68', 0, 'Ev607'),
+        ('Ev607', 0, 's69', 0, 'C603_2'),
+        ('Ev607', 1, 's70', 0, 'MX5'),
+        ('C603_2', 0, 'crude_oil', None, None),
+        ('C603_2', 1, 's71', 0, 'MX6'),
+        ('MH604', 0, 's65', 1, 'MX6'),
+        ('MX6', 0, 's73', 0, 'D610'),
+        (None, None, 'dryer_air', 1, 'D610'),
+        (None, None, 'natural_gas', 2, 'D610'),
+        ('D610', 0, 's74', 0, 'MH612'),
+        ('D610', 1, 's75', 0, 'X611'),
+        ('D610', 2, 's76', None, None),
+        ('MH612', 0, 'DDGS', None, None),
+        (None, None, 'oxidizer_air', 1, 'X611'),
+        (None, None, 's77', 2, 'X611'),
+        ('X611', 0, 's78', None, None),
+        ('X504', 0, 's53', 1, 'MX3'),
+        ('MX3', 0, 's49', 0, 'T503_T507'),
+        ('T503_T507', 0, 's50', 0, 'HX500'),
+        ('T503_T507', 1, 's51', 0, 'P508'),
+        ('HX500', 0, 's52', 0, 'X504'),
+        ('X504', 1, 's54', 0, 'HX501'),
+        ('HX501', 0, 's55', 0, 'V511'),
+        ('V511', 0, 's56', 0, 'P512'),
+        ('P512', 0, 's57', 1, 'MX4'),
+        (None, None, 'denaturant', 0, 'V509'),
+        ('V509', 0, 's58', 0, 'P510'),
+        ('P510', 0, 's59', 0, 'MX4'),
+        ('MX4', 0, 's60', 0, 'V513'),
+        ('V513', 0, 'ethanol', None, None),
+        ('P508', 0, 'recycle_process_water', 2, 'MX5'),
+        (None, None, 'scrubber_water', 0, 'V409'),
+        ('V409', 0, 's41', None, None),
+        ('V409', 1, 's42', 0, 'P410'),
+        ('P410', 0, 's43', 1, 'MX5'),
+        ('MX5', 0, 's72', 0, 'T608'),
+        (None, None, '', 0, 'other_facilities'),
+        ('other_facilities', 0, 's79', None, None),
+        (None, None, 'makeup_water', 1, 'T608'),
+        (None, None, '', 2, 'T608'),
+        (None, None, '', 3, 'T608'),
+        ('T608', 0, 'process_water', None, None),
+        ('T608', 1, 'wastewater', None, None),
+        ('T608', 2, '', None, None),
+    ]
+    assert_flowsheet(nodes, edges, """
+                                                                                                                                                       [MX5*]
+                                                                                                                                                          ^
+                                                                                                                                                          |
+                                                                                                                                                         [P508]
+                                                                                                                                        --[P502]          ^
+                                                          lime->[V305]                                                                  |  ^       -------|---------------------           denaturant->[V509]->[P510]                            s77
+                                                                 |                                                                      |  |       |      |                    |                                |                                  |
+                                                                 -------                                                                |  |       v      |                    |                                v                                  v
+                                                                       |                                                                | [T501]->[MX3]->[TT503507]->[HX500]->[X504]->[HX501]->[V511]->[P512]->[MX4]->[V513]->ethanol oxidizerai->[X611]->s78
+                                         alpha_amylase->[V301]->[P302] |                                                                |  ^                                                                                                       ^
+                                                                 |     |                                                                |  |                                                                [MH604*]                               |
+                                                                 +-----+----------------------------------------------------------------|--|-----------------------------                                        |             ---------------------
+                                                                 v                                                                      v  |                            |                                        v             |
+corn->[MH101]->[V102]->[MH103]->[M104]->[V105]->[W106]->[V107]->[V307]->[P311]->[E312]->[HX101]->[V310]->[E316]->[V412]->[PX]->[P301]->[E413]->[V601]->[P602]->[C603]->[S1]->[V605]->[P606]->[Ev607]->[C6032]-->[MX6]-------->[D610]+->[MH612]->DDGS
+                        |                                        ^  ^            |  ^                     |  ^                                                  |                             |        |                       ^    |
+                        v                                        |  |            |  |                     ---|-------------------------------                   -->[MH604*]       -------------        v                       |    -->s76
+                        s4                  recycled_process_water  |            |  --------------           |                              |                                     |                    crude_oil     dryer_air-+
+                                                                    |            v               |           |                              |             yeast->[V403]->[P404]   |                                            |
+                                                                    |    steam->[E313]->[V314]->[P308]     ---                              v                             |       | --[P508*]                      natural_gas--
+                                                                    |                                      |   glucoamyla->[V317]->[P318]->[V321]->[P322]                 |       | |
+                                                  ammonia->[V303]->[P304]                                  |                                ^       |                     |       v v
+                                                                                                           |                                |       |                     |      [MX5]-------->[T608]+->process_water
+                                                                                                           |                                |       |                     |       ^             ^    |
+                                                                                                           |     sulfuric_acid->[V319]->[P320]      |                     |       |             |    +->wastewater
+                                                                                                           |                                        |                     |       |  makeupwate-+    |
+                                                                                                           |                                        |                     |       |             |    -->
+                                                                                                           |                                        |                     |       |            -+
+                                                                                                           |                                        |                     |       |             |
+                                                                                                           |                                        |                     |       |            --
+                                                                                                           |                                        |                     |       |                    [MX6*]
+                                                                                                           |                                        | --[MX*]             |       |                       ^
+                                                                                                           |                                        | |                   |       -------------           |
+                                                                                                           |                                        v v                   v                   |      [MH604]
+                                                                                                           |                                       [E401]------->[E402]->[V405]----->[V409]->[P410]   ^
+                                                                                                           |                                         |                    |           ^  |            |
+                                                                                                           |                                         |                    |           |  v        [C603*]
+                                                                                                           |                                         v                    |  scrubberwa  s41
+                                                                                                           -----------------------------------------[P407]                |
+                                                                                                                                                                          v
+->[otherfacil]->s79                                                                                                                                   [E401*]<-[MX]<-----[P406]
 """)
 
 # %% Plots
@@ -848,7 +1052,7 @@ def test_plot():
 if __name__ == '__main__':
     import matplotlib.pyplot as plt
     plt.rcParams['figure.max_open_warning'] = 0 # One figure for each test
-    PLOT = True
+    PLOT = False
     test_single_unit()
     test_stream_labels()
     test_unit_labels()
@@ -879,6 +1083,8 @@ if __name__ == '__main__':
     test_recycle_through_unit_with_side_feed()
     test_two_recycle_loops()
     test_long_recycle_loop_with_inner_recycle()
+    test_connectors_before_extensions()
     test_sugarcane_biorefinery()
+    test_corn_biorefinery()
     test_plot()
     plt.show()

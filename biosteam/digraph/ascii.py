@@ -41,14 +41,31 @@ The layout is created as follows:
    to an upstream unit) wrap around the main line, above or below it.
    Branches (the other linear segments) that feed into or leave the main
    line are placed on rows above or below.
-3. Streams are routed orthogonally with an A* search that penalizes bends
-   and crossings, and joins streams with the same source or sink.
-4. Branches are added one at a time (the main line first): for each new
-   branch, only its side of the main line, its spacing, the sides of its
-   streams, and the positions of its units are chosen. The best layout has
-   the smallest loss: errors (e.g., overlapping lines) plus fractions of an
-   error for junctions, crossings, turns, and stretched lines; then the
-   smallest height.
+3. Streams enter and leave the sides of units or any letter of their labels
+   (on the top or bottom; never the brackets), at letters where lines go
+   straight when possible. Streams are routed orthogonally: first as simple
+   shapes (toward the sink one axis at a time, with at most 4 bends),
+   checked with a little math on bitmasks of the cells of each row and
+   column (blocked cells, lines, and text); only when these are blocked is
+   an A* search used (it penalizes bends and crossings). Streams to (or
+   from) the same side of a unit may join at junctions (as costly as 4
+   cells of line), and recycles in the way of a line may be pushed out
+   (as costly as 8 cells of line) instead of going around them.
+   A line that would wrap around its source (above the source and later
+   right below it, or the other way around), break a rule, or not be drawn
+   at all is split between connectors instead: the source goes into a
+   connector named after the sink (``[XX]->[YY*]``) and a connector named
+   after the source goes into the sink (``[XX*]->[YY]``). Connectors are
+   placed in free space right next to the units as lines are routed.
+4. Branches are added one at a time: the main line first, then the recycle
+   branches of the main line, and last other branches (each together with
+   its own recycle branches). For each new branch, only its side of the
+   main line, its spacing, the sides of its streams, and the positions of
+   its units are chosen. The best layout has the smallest loss: errors
+   (e.g., overlapping lines) are the worst; then connectors (just under one
+   error each); then tiny fractions of an error for junctions, crossings,
+   turns, and stretched lines (no number of them is as bad as a connector);
+   then the shortest recycle loops and the smallest height.
 
 Unconnected sections of a flowsheet are drawn separately. The layout engine
 works with any nodes and edges (see `ascii_flowsheet`); only the path tools
@@ -80,15 +97,27 @@ CROSS_COST = 1 # Streams may cross (better than going around)
 OVERLAP_COST = 500
 PORT_BEND_COST = 25 # Bending right next to a port, junction, or arrow (an error)
 ADJACENT_COST = 12 # Running right next to another line (an error)
-JUNCTION_COST = 2 # Joining lines with the same source or sink
+JUNCTION_COST = 4 # Joining lines with the same source or sink (as much as 4 cells of line)
 # Loss of layouts (in errors; overlaps, jogs, lines right next to each other,
-# and label collisions count as one error each)
+# and label collisions count as one error each). Errors are the worst, then
+# connectors (just under one error), then everything else: junctions,
+# crossings, turns, and stretched lines are tiny fractions of an error (no
+# number of them is as bad as a connector), and longer recycle loops only
+# count after the loss
 FAILED_ERROR = 10 # Streams that could not be drawn
-JUNCTION_ERROR = 0.2
-CROSSING_ERROR = 0.3
-BEND_ERROR = 0.5
-STRETCH_ERROR = 0.1 # Each extra cell of lines between units side by side
+FRACTION = 1e-3 # Scale of the fractions of an error
+STRETCH_ERROR = 0.1 * FRACTION # Each extra cell of lines between units side by side
+JUNCTION_ERROR = 4 * STRETCH_ERROR # As much as 4 cells of line
+CROSSING_ERROR = 0.3 * FRACTION
+BEND_ERROR = 0.5 * FRACTION
 RECYCLE_ELBOWS = 2 # Every recycle loop has at least two elbows
+RECYCLE_PUSH_COST = 8 # Pushing a recycle out of the way of another line (as much as 8 cells of line)
+DETOUR = 16 # Cells beyond the shortest route of a line that make it a detour (streams in the way may be extended)
+EXTENSIONS = (4,) # Columns added to a stream in the way of a line (so the line can cross it; columns not needed are removed when the grid is compacted)
+CONNECTOR_ERROR = 0.9 # Each stream split between connectors ([sink*] next to the source and [source*] next to the sink; better than any error)
+CONNECTOR_RADIUS = 8 # Connectors are placed at most this far (in rows or columns) from the ports
+CONNECTOR_TRIES = 40 # Places tried for each connector (closest first)
+SEARCH_LIMIT = 2000 # Cells searched (by A*) for lines that do not fit simple shapes in trials
 # Extra rows, extra columns, and extra rows between units off the main line
 # (tried for the whole flowsheet once every branch is placed)
 FINAL_SPACINGS = ((0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0))
@@ -169,29 +198,132 @@ def _port_cell(node, port):
     if side == 'T': return node.x + i, node.y - 1
     return node.x + i, node.y + 1
 
+def _port_capacity(width):
+    """Return the number of lines that fit on the top (or bottom) of a unit
+    of the given width (including brackets): lines enter and leave at the
+    letters of the label (not the brackets), with a space between lines."""
+    return max((width - 3) // 2 + 1, 1)
+
+
+def _port_offsets(width, k):
+    """
+    Return the offsets of k ports on the top (or bottom) of a unit of the
+    given width (including brackets): the first letter for one port, and
+    spread over the letters of the label for more ports (with a space
+    between them when the label is long enough).
+    """
+    if k <= 1: return [1][:k]
+    span = width - 3 # From the first to the last letter
+    if span >= k - 1:
+        return [1 + round(j * span / (k - 1)) for j in range(k)]
+    return [min(1 + j, width - 2) for j in range(k)]
+
+
 _outward = {'L': LEFT, 'R': RIGHT, 'T': UP, 'B': DOWN}
 _inward = {'L': RIGHT, 'R': LEFT, 'T': DOWN, 'B': UP}
 _arrow = {'L': '>', 'R': '<', 'T': 'v', 'B': '^'}
 
 
+class _Masks:
+    """
+    Cells of a grid by kind as bitmasks: an integer for each row (a bit for
+    each column) and an integer for each column (a bit for each row). Lines
+    are checked against them with a few integer operations instead of cell
+    by cell. The kind of each value is given by `key` (None for no kind).
+    """
+    __slots__ = ('rows', 'cols', 'key', 'width', 'height')
+
+    def __init__(self, width, height, key):
+        self.width = width
+        self.height = height
+        self.key = key
+        self.rows = {}
+        self.cols = {}
+
+    def row(self, kind):
+        rows = self.rows.get(kind)
+        if rows is None: rows = self.rows[kind] = [0] * self.height
+        return rows
+
+    def col(self, kind):
+        cols = self.cols.get(kind)
+        if cols is None: cols = self.cols[kind] = [0] * self.width
+        return cols
+
+    def change(self, x, y, old, new):
+        key = self.key
+        a = key(old)
+        b = key(new)
+        if a == b: return
+        if a is not None:
+            self.row(a)[y] &= ~(1 << x)
+            self.col(a)[x] &= ~(1 << y)
+        if b is not None:
+            self.row(b)[y] |= 1 << x
+            self.col(b)[x] |= 1 << y
+
+
+class _Row(list):
+    """Row of a grid that keeps the bitmasks of its kinds of cells up to date."""
+    __slots__ = ('y', 'masks')
+
+    def __init__(self, values, y, masks):
+        list.__init__(self, values)
+        self.y = y
+        self.masks = masks
+
+    def __setitem__(self, x, value):
+        if isinstance(x, slice):
+            old = list.__getitem__(self, x)
+            list.__setitem__(self, x, value)
+            change = self.masks.change
+            for i, o in zip(range(*x.indices(len(self))), old):
+                change(i, self.y, o, list.__getitem__(self, i))
+            return
+        old = list.__getitem__(self, x)
+        list.__setitem__(self, x, value)
+        if old != value: self.masks.change(x, self.y, old, value)
+
+
+def _state_kind(state):
+    return None if state == FREE else state
+
+def _orientation_kind(orientation):
+    return orientation
+
+def _text_kind(char):
+    return None if char in ' -|' else True
+
+
 class _Grid:
     __slots__ = ('width', 'height', 'chars', 'state', 'collisions',
                  'source', 'sink', 'orientation', 'no_junction', 'cells', 'vertical_only',
-                 'tags')
+                 'tags', 'sinks', 'sink_cells', 'state_masks', 'orientation_masks',
+                 'text_masks', 'vertical_only_masks', 'search_limit', 'capped', 'collided')
 
     def __init__(self, width, height):
         self.width = width
         self.height = height
         self.collisions = 0
-        self.chars = [[' '] * width for _ in range(height)]
-        self.state = [[FREE] * width for _ in range(height)]
+        self.collided = [] # Text drawn over other text or reserved cells (x, y, new, old)
+        # Cells by kind as bitmasks (to check lines with a little math)
+        self.state_masks = states = _Masks(width, height, _state_kind)
+        self.orientation_masks = orientations = _Masks(width, height, _orientation_kind)
+        self.text_masks = texts = _Masks(width, height, _text_kind)
+        self.vertical_only_masks = None
+        self.search_limit = None # Maximum number of cells searched by A* for a line
+        self.capped = 0 # Lines not drawn because the search was too long
+        self.chars = [_Row([' '] * width, y, texts) for y in range(height)]
+        self.state = [_Row([FREE] * width, y, states) for y in range(height)]
         self.source = [[None] * width for _ in range(height)] # Source of lines through cell
         self.sink = [[None] * width for _ in range(height)] # Sink of lines through cell
-        self.orientation = [[None] * width for _ in range(height)] # HORIZONTAL, VERTICAL, or CORNER
+        self.orientation = [_Row([None] * width, y, orientations) for y in range(height)] # HORIZONTAL, VERTICAL, or CORNER
         self.no_junction = set() # Cells right next to ports
         self.vertical_only = set() # Cells right above or below units (only '|' allowed)
         self.cells = {} # Line cells by source
+        self.sink_cells = {} # Line cells by sink
         self.tags = set() # Cells of recycle lines (kept in place when the grid is compacted)
+        self.sinks = set() # Sinks of lines drawn (other lines to them may merge into them)
 
     def inside(self, x, y):
         return 0 <= x < self.width and 0 <= y < self.height
@@ -199,6 +331,7 @@ class _Grid:
     def block_text(self, x, y, text):
         if not (0 <= y < self.height):
             self.collisions += len(text)
+            self.collided.append((x, y, text, None))
             return
         chars = self.chars[y]
         state = self.state[y]
@@ -207,12 +340,14 @@ class _Grid:
             if 0 <= xi < self.width:
                 if state[xi] != FREE and chars[xi] != c:
                     self.collisions += 1
+                    self.collided.append((xi, y, c, chars[xi]))
                     if chars[xi] != ' ': continue # Never draw over other text
                 chars[xi] = c
                 state[xi] = BLOCKED
                 if c == '|': self.orientation[y][xi] = VERTICAL # Bus of a manifold or stub
             else:
                 self.collisions += 1
+                self.collided.append((xi, y, c, None))
 
     def to_array(self):
         """Turn the canvas into an array of characters (once every line is
@@ -328,7 +463,317 @@ def _facing(e):
     return False
 
 
-def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
+def _reachable(grid, cell, d, straight, ends):
+    """
+    Return False if a line surely cannot reach the given cell moving in
+    direction d, or (with d reversed) leave it: the line goes straight
+    through the first `straight` cells next to it and through cells right
+    above or below units (where lines cannot bend or run sideways), so
+    none of these may be blocked. This quickly rules out ports that are
+    walled in (instead of searching the whole grid). Return True otherwise
+    (the line may or may not be drawn) or if the line reaches one of the
+    given ends (cells at the other end of the line).
+    """
+    x, y = cell
+    dx = DX[d]
+    dy = DY[d]
+    state = grid.state
+    vertical_only = grid.vertical_only
+    W = grid.width
+    H = grid.height
+    k = 1
+    while True:
+        px = x - k * dx
+        py = y - k * dy
+        if (px, py) in ends: return True
+        if not (0 <= px < W and 0 <= py < H) or state[py][px] == BLOCKED: return False
+        if (px, py) in vertical_only:
+            if dx: return False # Only vertical lines right above or below units
+        elif k > straight:
+            return True # The line may bend here
+        k += 1
+
+
+def _distances(grid, goal, source, overlaps=True):
+    """
+    Return the number of steps from each cell to the goal around blocked
+    cells and lines from the same source (as a flat list by row; -1 where
+    the goal cannot be reached). If `overlaps` is False, other lines can
+    only be crossed at right angles. Other rules (e.g., no lines right next
+    to text) are ignored, so these are lower bounds of the length of lines.
+    """
+    W = grid.width
+    H = grid.height
+    state = grid.state
+    sources = grid.source
+    distance = [-1] * (W * H)
+    gx, gy = goal
+    distance[gy * W + gx] = 0
+    frontier = [goal]
+    k = 0
+    # Cells that lines can pass through (horizontally, vertically)
+    if overlaps:
+        passable = {FREE: (True, True), HORIZONTAL: (True, True), VERTICAL: (True, True),
+                    CROSSING: (True, True), CORNER: (True, True), BLOCKED: (False, False)}
+    else:
+        passable = {FREE: (True, True), HORIZONTAL: (False, True), VERTICAL: (True, False),
+                    CROSSING: (False, False), CORNER: (False, False), BLOCKED: (False, False)}
+    while frontier:
+        k += 1
+        reached = []
+        for x, y in frontier:
+            here = passable[state[y][x]] if k > 1 else (True, True)
+            for nx, ny, axis in ((x + 1, y, 0), (x - 1, y, 0), (x, y + 1, 1), (x, y - 1, 1)):
+                if 0 <= nx < W and 0 <= ny < H and here[axis]:
+                    i = ny * W + nx
+                    if (distance[i] < 0 and passable[state[ny][nx]][axis]
+                        and sources[ny][nx] != source):
+                        distance[i] = k
+                        reached.append((nx, ny))
+        frontier = reached
+    return distance
+
+
+def _vertical_only_masks(grid):
+    """Return bitmasks (by row and by column) of cells right above or below
+    units (built once the units are placed)."""
+    masks = grid.vertical_only_masks
+    if masks is None or masks[0] != len(grid.vertical_only):
+        rows = [0] * grid.height
+        cols = [0] * grid.width
+        for x, y in grid.vertical_only:
+            if 0 <= x < grid.width and 0 <= y < grid.height:
+                rows[y] |= 1 << x
+                cols[x] |= 1 << y
+        grid.vertical_only_masks = masks = (len(grid.vertical_only), rows, cols)
+    return masks[1], masks[2]
+
+
+def _shape_route(grid, starts, goal, goal_dir, source, sink, limit=None):
+    """
+    Return the best orthogonal path with at most 4 bends that follows every
+    rule (no overlaps, no lines right next to other lines or text, no bends
+    right next to ports or arrows, and only crossings at right angles), or
+    None if there is none. Lines move toward the goal one axis at a time
+    (straight, then with one bend, then two); only when these are blocked
+    are other places to turn tried (lines that go over or around units).
+    Lines are checked against bitmasks of the cells of the grid (by row and
+    by column) with a few integer operations per segment, and places to turn
+    are only taken from the cells a line can reach straight from the start
+    and from the goal. Paths cost as much as in `_route` (cells, bends, and
+    crossings). Return the path (as in `_route`) and the junction it starts
+    from.
+    """
+    W = grid.width
+    H = grid.height
+    S = grid.state_masks
+    O = grid.orientation_masks
+    blocked_r = S.row(BLOCKED); blocked_c = S.col(BLOCKED)
+    horizontal_r = S.row(HORIZONTAL); horizontal_c = S.col(HORIZONTAL)
+    vertical_r = S.row(VERTICAL); vertical_c = S.col(VERTICAL)
+    crossing_r = S.row(CROSSING); crossing_c = S.col(CROSSING)
+    corner_r = S.row(CORNER); corner_c = S.col(CORNER)
+    lines_h_r = O.row(HORIZONTAL); lines_v_c = O.col(VERTICAL)
+    corners_r = O.row(CORNER); corners_c = O.col(CORNER)
+    text_c = grid.text_masks.col(True)
+    vertical_only_r, vertical_only_c = _vertical_only_masks(grid)
+    # Cells of lines with the same source or sink (they are never touched)
+    forbidden_r = {}
+    forbidden_c = {}
+    for cells in (grid.cells.get(source, ()), grid.sink_cells.get(sink, ())):
+        for x, y in cells:
+            forbidden_r[y] = forbidden_r.get(y, 0) | (1 << x)
+            forbidden_c[x] = forbidden_c.get(x, 0) | (1 << y)
+    hbad_cache = {}
+    vbad_cache = {}
+    def hbad(y):
+        # Cells of row y where a horizontal line cannot go straight through
+        value = hbad_cache.get(y)
+        if value is None:
+            value = (blocked_r[y] | horizontal_r[y] | crossing_r[y] | corner_r[y]
+                     | vertical_only_r[y] | forbidden_r.get(y, 0))
+            for r in (y - 1, y + 1): # Lines right next to it
+                if 0 <= r < H: value |= crossing_r[r] | lines_h_r[r] | corners_r[r]
+            hbad_cache[y] = value
+        return value
+    def vbad(x):
+        # Cells of column x where a vertical line cannot go straight through
+        value = vbad_cache.get(x)
+        if value is None:
+            value = (blocked_c[x] | vertical_c[x] | crossing_c[x] | corner_c[x]
+                     | forbidden_c.get(x, 0))
+            for c in (x - 1, x + 1): # Lines or text right next to it
+                if 0 <= c < W: value |= crossing_c[c] | lines_v_c[c] | corners_c[c] | text_c[c]
+            vbad_cache[x] = value
+        return value
+    def segment(axis, line, a, b):
+        # Crossings of the cells between a and b (exclusive) on a row (axis
+        # 0) or column (axis 1), or None if the line cannot go through
+        if a > b: a, b = b, a
+        n = b - a - 1
+        if n <= 0: return 0
+        mask = ((1 << n) - 1) << (a + 1)
+        if axis == 0:
+            if hbad(line) & mask: return None
+            return (vertical_r[line] & mask).bit_count()
+        else:
+            if vbad(line) & mask: return None
+            return (horizontal_c[line] & mask).bit_count()
+    def bend(x, y, axis):
+        # Whether a line arriving along the axis can turn at the cell
+        if not (0 <= x < W and 0 <= y < H): return False
+        if (blocked_r[y] | horizontal_r[y] | vertical_r[y] | crossing_r[y] | corner_r[y]
+            | vertical_only_r[y] | forbidden_r.get(y, 0)) >> x & 1: return False
+        return not ((hbad(y) >> x) & 1 if axis == 0 else (vbad(x) >> y) & 1)
+    def reach(axis, line, start, step):
+        # Farthest coordinate a line can reach straight from the start
+        if axis == 0:
+            if not 0 <= line < H: return start
+            bad = hbad(line)
+            end = W - 1
+        else:
+            if not 0 <= line < W: return start
+            bad = vbad(line)
+            end = H - 1
+        if step > 0:
+            rest = bad >> (start + 1)
+            if not rest: return end
+            return start + (rest & -rest).bit_length() - 1
+        else:
+            rest = bad & ((1 << start) - 1) if start > 0 else 0
+            if not rest: return 0
+            return rest.bit_length()
+    def between(a, b, step):
+        # Coordinates from a toward b (inclusive)
+        return range(a, b + step, step) if (b - a) * step >= 0 else range(0)
+    def point(axis, along, across):
+        return (along, across) if axis == 0 else (across, along)
+    gx, gy = goal
+    gd = goal_dir
+    B = 0 if gd in (LEFT, RIGHT) else 1
+    g_step = DX[gd] if B == 0 else DY[gd]
+    best = None if limit is None else limit + 1
+    chosen = None
+    def check(cost, start, corners):
+        # Keep the path if it follows the rules and costs less
+        nonlocal best, chosen
+        if best is not None and cost >= best: return
+        sx, sy, sd, cost0, junction, strict = start
+        points = [(sx, sy), *corners, (gx, gy)]
+        n = len(points) - 1
+        if n > 3:
+            # The line must not run over itself (segments that are not next
+            # to each other must not meet; for horizontal and vertical
+            # segments, they meet if their extents overlap)
+            for i in range(n - 2):
+                (a0, b0), (a1, b1) = points[i], points[i + 1]
+                for j in range(i + 2, n):
+                    (c0, d0), (c1, d1) = points[j], points[j + 1]
+                    if (min(a0, a1) <= max(c0, c1) and min(c0, c1) <= max(a0, a1)
+                        and min(b0, b1) <= max(d0, d1) and min(d0, d1) <= max(b0, b1)): return
+        crossings = 0
+        for i in range(n):
+            (x0, y0), (x1, y1) = points[i], points[i + 1]
+            if i and not bend(x0, y0, 1 if points[i - 1][0] == x0 else 0): return
+            c = segment(0, y0, x0, x1) if y0 == y1 else segment(1, x0, y0, y1)
+            if c is None: return
+            crossings += c
+        total = cost + CROSS_COST * crossings
+        if best is not None and total >= best: return
+        path = [(sx, sy, sd)]
+        for i in range(len(points) - 1):
+            (x0, y0), (x1, y1) = points[i], points[i + 1]
+            if y0 == y1:
+                d = RIGHT if x1 > x0 else LEFT
+                path.extend([(x, y0, d) for x in range(x0 + DX[d], x1 + DX[d], DX[d])])
+            else:
+                d = DOWN if y1 > y0 else UP
+                path.extend([(x0, y, d) for y in range(y0 + DY[d], y1 + DY[d], DY[d])])
+        # The line must not run over itself
+        if len(set([(x, y) for x, y, _ in path])) != len(path): return
+        best = total
+        chosen = (path, junction)
+    # Straight toward the goal one axis at a time (no more than two bends)
+    shapes = [] # Starts (and the lines they reach) for lines that go around
+    for start in starts:
+        sx, sy, sd, cost0, junction, strict = start
+        A = 0 if sd in (LEFT, RIGHT) else 1
+        s_step = DX[sd] if A == 0 else DY[sd]
+        if A == 0:
+            s_along, s_across, g_along, g_across = sx, sy, gx, gy
+        else:
+            s_along, s_across, g_along, g_across = sy, sx, gy, gx
+        if A == B:
+            if sd == gd and s_across == g_across and (g_along - s_along) * s_step >= 1:
+                check(abs(g_along - s_along) + cost0, start, ())
+            if junction is not None: continue
+            if abs(g_across - s_across) >= 2: # Z or U: turn where both lines can reach
+                run_s = reach(A, s_across, s_along, s_step)
+                run_g = reach(A, g_across, g_along, -g_step)
+                lasts = set(between(run_g, g_along - 2 * g_step, g_step))
+                for m in between(s_along + s_step, run_s, s_step):
+                    if m in lasts:
+                        cost = (abs(m - s_along) + abs(g_across - s_across) + abs(g_along - m)
+                                + 2 * BEND_COST + cost0)
+                        check(cost, start, (point(A, m, s_across), point(A, m, g_across)))
+        else:
+            # The goal is entered along the other axis (g_across is the
+            # line of the goal along the first axis)
+            if ((g_along - s_along) * s_step >= 1
+                and ((gy if B == 1 else gx) - s_across) * g_step >= 2):
+                corner = point(A, g_along, s_across)
+                cost = abs(g_along - s_along) + abs(g_across - s_across) + BEND_COST + cost0
+                check(cost, start, (corner,))
+        if junction is None: shapes.append((start, A, s_step, s_along, s_across, g_along, g_across))
+    if chosen is not None: return chosen
+    # Blocked: try other places to turn (lines that go over or around
+    # units), cheapest first
+    candidates = []
+    for start, A, s_step, s_along, s_across, g_along, g_across in shapes:
+        cost0 = start[3]
+        run_s = reach(A, s_across, s_along, s_step)
+        firsts = list(between(s_along + s_step, run_s, s_step))
+        if A == B:
+            run_g = reach(A, g_across, g_along, -g_step)
+            lasts = list(between(run_g, g_along - 2 * g_step, g_step))
+            for m1 in firsts:
+                lo1 = reach(1 - A, m1, s_across, -1)
+                hi1 = reach(1 - A, m1, s_across, 1)
+                for m3 in lasts:
+                    if abs(m3 - m1) < 2: continue
+                    lo = max(lo1, reach(1 - A, m3, g_across, -1))
+                    hi = min(hi1, reach(1 - A, m3, g_across, 1))
+                    base = (abs(m1 - s_along) + abs(m3 - m1) + abs(g_along - m3)
+                            + 4 * BEND_COST + cost0)
+                    if best is not None and base + abs(g_across - s_across) >= best: continue
+                    for m2 in range(lo, hi + 1):
+                        if abs(m2 - s_across) < 2 or abs(m2 - g_across) < 2: continue
+                        cost = base + abs(m2 - s_across) + abs(g_across - m2)
+                        candidates.append((cost, start, (point(A, m1, s_across), point(A, m1, m2),
+                                                         point(A, m3, m2), point(A, m3, g_across))))
+        else:
+            # Along the first axis, across, along the first axis again, and
+            # into the goal along the other axis (B)
+            g_line = g_along # Line of the goal (a coordinate along the first axis)
+            g_in = g_across # Coordinate of the goal along its own axis
+            run_g = reach(B, g_line, g_in, -g_step)
+            lasts = list(between(run_g, g_in - 2 * g_step, g_step))
+            for m1 in firsts:
+                if abs(g_line - m1) < 2: continue
+                for m2 in lasts:
+                    if abs(m2 - s_across) < 2: continue
+                    cost = (abs(m1 - s_along) + abs(m2 - s_across) + abs(g_line - m1)
+                            + abs(g_in - m2) + 3 * BEND_COST + cost0)
+                    candidates.append((cost, start, (point(A, m1, s_across), point(A, m1, m2),
+                                                     point(A, g_line, m2))))
+    candidates.sort(key=lambda i: i[0])
+    for cost, start, corners in candidates:
+        if best is not None and cost >= best: break
+        check(cost, start, corners)
+    return chosen
+
+
+def _route(grid, starts, goal, goal_dir, goal_open, source, sink, limit=None, overlaps=True, merge=True):
     """
     A* search for an orthogonal path to the goal port (arriving in the goal
     direction) or to a line going to the same sink (merging at a junction).
@@ -339,10 +784,29 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
     when there is no other way). Lines are never crossed by lines with the
     same source or sink to avoid confusing crossings with junctions.
 
+    If `limit` is given, paths that cost more are not searched. If
+    `overlaps` is False, paths never overlap other lines. If `merge` is False,
+    paths only end at the goal.
+
     Return the path, the junction it starts from, and the junction it ends at
     (or None).
 
     """
+    # Ports that are walled in are ruled out without a search (unless the
+    # line can branch off or merge into other lines)
+    merge = merge and sink in grid.sinks
+    if goal_open and not merge:
+        if not _reachable(grid, goal, goal_dir, 1, set([(i[0], i[1]) for i in starts])):
+            return None, None, None
+    if len(starts) == 1 and starts[0][4] is None:
+        x, y, d, *_ = starts[0]
+        if not _reachable(grid, (x, y), (d + 2) % 4, 0, (goal,)): return None, None, None
+    # Lines that fit a simple shape (at most 4 bends) are found with a
+    # little math on bitmasks of the grid; only other lines are searched
+    # cell by cell
+    if goal_open:
+        found = _shape_route(grid, starts, goal, goal_dir, source, sink, limit)
+        if found is not None: return found[0], found[1], None
     state = grid.state
     chars = grid.chars
     sources = grid.source
@@ -352,23 +816,57 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
     W = grid.width
     H = grid.height
     gx, gy = goal
+    inf = float('inf')
+    distance = None # Lower bounds of the cost to the goal around obstacles (once the search gets long)
     def h(x, y, d):
         if x == gx and y == gy: return 0
-        return abs(x - gx) + abs(y - gy) + BEND_COST * _minimum_bends(x, y, d, gx, gy, goal_dir)
+        value = abs(x - gx) + abs(y - gy) + BEND_COST * _minimum_bends(x, y, d, gx, gy, goal_dir)
+        if distance is not None:
+            around = distance[y * W + x]
+            if around == inf: return inf # The goal cannot be reached from here
+            if around > value: return around
+        return value
     best = {}
     parents = {}
     initial = {}
     heap = []
     for x, y, d, cost, junction, strict in starts:
         current = (x, y, d)
-        if cost < best.get(current, float('inf')):
+        if cost < best.get(current, inf):
             best[current] = cost
             parents[current] = None
             initial[current] = (junction, strict)
             heapq.heappush(heap, (cost + h(x, y, d), cost, current))
+    # Lines that need to go around obstacles (e.g., recycles around the
+    # flowsheet) make the search explore most of the grid. Once the search
+    # gets long, the distances to the goal around obstacles are found (a
+    # breadth-first search from the goal) and used as the heuristic instead,
+    # so that the search goes straight to the goal. This is only done when
+    # the line cannot merge into other lines (which may be anywhere).
+    budget = W * H // 4 + 200 if goal_open and not merge else None
+    expanded = 0
     while heap:
+        if budget is not None and expanded > budget:
+            budget = None
+            # Lines from cells that cannot reach the goal without
+            # overlapping other lines overlap at least once
+            distance = _distances(grid, goal, source, False)
+            if overlaps:
+                around = _distances(grid, goal, source)
+                distance = [i if i >= 0 else j if j < 0 else j + OVERLAP_COST
+                            for i, j in zip(distance, around)]
+            distance = [inf if i < 0 else i for i in distance]
+            heap = [(cost + h(*current), cost, current) for _, cost, current in heap
+                    if best.get(current) == cost]
+            heap = [i for i in heap if i[0] < inf]
+            heapq.heapify(heap)
+            continue
         f, cost, current = heapq.heappop(heap)
         if best.get(current, None) != cost: continue
+        expanded += 1
+        if grid.search_limit is not None and expanded > grid.search_limit:
+            grid.capped += 1 # Too long to search (counted as a line that could not be drawn)
+            return None, None, None
         if len(current) == 4: # Merged into a line going to the same sink
             _, mx, my, md = current
             current = parents[current]
@@ -398,7 +896,7 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
                     if initial[current][1]: continue
                     step += PORT_BEND_COST
                 if here != FREE:
-                    if here == BLOCKED: continue
+                    if here == BLOCKED or not overlaps: continue
                     step += OVERLAP_COST
                 step += BEND_COST
             nx = x + DX[nd]
@@ -406,9 +904,9 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
             if not (0 <= nx < W and 0 <= ny < H): continue
             horizontal = nd in (LEFT, RIGHT)
             if horizontal and (nx, ny) in vertical_only: continue # Only '|' right above or below units
-            if sink is not None and sinks[ny][nx] == sink:
+            if sinks[ny][nx] == sink:
                 o = orientation[ny][nx]
-                if ((nx, ny) not in no_junction and
+                if (merge and (nx, ny) not in no_junction and
                     (o == CORNER or (o == HORIZONTAL) != horizontal)):
                     new = (None, nx, ny, nd)
                     # Prefer joining close to the arrow
@@ -430,8 +928,10 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
                 elif s != FREE:
                     if (s == VERTICAL and horizontal) or (s == HORIZONTAL and not horizontal):
                         step += CROSS_COST
-                    else:
+                    elif overlaps:
                         step += OVERLAP_COST
+                    else:
+                        continue
             if horizontal:
                 for yy in (ny - 1, ny + 1):
                     if 0 <= yy < H and (state[yy][nx] == CROSSING or orientation[yy][nx] in (HORIZONTAL, CORNER)):
@@ -448,10 +948,12 @@ def _route(grid, starts, goal, goal_dir, goal_open, source, sink):
                 if beside and not (nx == gx and ny == gy): continue
             new = (nx, ny, nd)
             new_cost = cost + step
-            if new_cost < best.get(new, float('inf')):
+            if new_cost < best.get(new, inf):
+                f = new_cost + h(nx, ny, nd)
+                if f == inf or (limit is not None and f > limit): continue
                 best[new] = new_cost
                 parents[new] = current
-                heapq.heappush(heap, (new_cost + h(nx, ny, nd), new_cost, new))
+                heapq.heappush(heap, (f, new_cost, new))
     return None, None, None
 
 
@@ -541,6 +1043,113 @@ def _clear(grid, path, source, sink):
     return 0 <= x < W and 0 <= y < H
 
 
+def _erase_path(grid, path, source, sink):
+    """Erase a line drawn without junctions (lines it crosses stay)."""
+    chars = grid.chars
+    state = grid.state
+    sources = grid.source
+    sinks = grid.sink
+    orientation = grid.orientation
+    n = len(path)
+    for i, (x, y, d) in enumerate(path):
+        if i < n - 1 and state[y][x] == CROSSING: # Keep the other line
+            if d in (LEFT, RIGHT):
+                chars[y][x] = '|'; state[y][x] = orientation[y][x] = VERTICAL
+            else:
+                chars[y][x] = '-'; state[y][x] = orientation[y][x] = HORIZONTAL
+        else:
+            chars[y][x] = ' '; state[y][x] = FREE; orientation[y][x] = None
+            sources[y][x] = sinks[y][x] = None
+    cells = set([(x, y) for x, y, _ in path])
+    for lines in (grid.cells.get(source), grid.sink_cells.get(sink)):
+        if lines: lines[:] = [i for i in lines if i not in cells]
+
+
+_entry_side = {UP: 'B', DOWN: 'T', RIGHT: 'L', LEFT: 'R'} # Side of a unit entered by a line moving in a direction
+
+
+def _connector(grid, end, end_dir, text, inlet, source, sink):
+    """
+    Place a connector (text such as ``[unit*]``, drawn like a unit) in free
+    space close to the end of a line, connect it with a simple line (see
+    `_shape_route`), and draw both. If `inlet` is True, the line leaves
+    `end` (moving in `end_dir`) and enters the connector; otherwise, it
+    leaves the connector and enters `end` (moving in `end_dir`). Lines meet
+    connectors at their letters (on the top or bottom) or their sides.
+
+    Places of the connector are checked with bitmasks of the grid: the
+    connector and the cells around it must be free (so nothing touches it).
+    Places are tried from the shortest possible line (cells and bends) up to
+    `CONNECTOR_TRIES` places within `CONNECTOR_RADIUS` of the end.
+
+    Return the path, the cells blocked around the connector (with their
+    previous states), and the source and sink of the line; or None if there
+    is no room.
+    """
+    W = grid.width
+    H = grid.height
+    L = len(text)
+    S = grid.state_masks
+    taken = [a | b | c | d | f for a, b, c, d, f in zip(
+        S.row(BLOCKED), S.row(HORIZONTAL), S.row(VERTICAL), S.row(CROSSING), S.row(CORNER)
+    )]
+    ex, ey = end
+    box = (1 << (L + 2)) - 1 # The connector and a cell on each side
+    candidates = []
+    for y in range(max(ey - CONNECTOR_RADIUS, 1), min(ey + CONNECTOR_RADIUS, H - 2) + 1):
+        for x in range(max(ex - CONNECTOR_RADIUS - L, 1), min(ex + CONNECTOR_RADIUS, W - L - 1) + 1):
+            mask = box << (x - 1)
+            if (taken[y - 1] | taken[y] | taken[y + 1]) & mask: continue
+            ports = [(x - 1, y, RIGHT if inlet else LEFT), (x + L, y, LEFT if inlet else RIGHT)]
+            for c in range(x + 1, x + L - 1): # Letters (not the brackets or the '*')
+                if text[c - x] in '[]*': continue
+                ports.append((c, y - 1, DOWN if inlet else UP))
+                ports.append((c, y + 1, UP if inlet else DOWN))
+            for px, py, d in ports:
+                if inlet:
+                    bends = _minimum_bends(ex, ey, end_dir, px, py, d)
+                else:
+                    bends = _minimum_bends(px, py, d, ex, ey, end_dir)
+                bound = abs(px - ex) + abs(py - ey) + BEND_COST * bends
+                candidates.append((bound, abs(y - ey), x, y, px, py, d))
+    candidates.sort()
+    state = grid.state
+    for bound, _, x, y, px, py, d in candidates[:CONNECTOR_TRIES]:
+        # Block the connector and the cells around it (but its port) while routing
+        blocked = [(i, j) for j in (y - 1, y, y + 1) for i in range(x - 1, x + L + 1)
+                   if (i, j) != (px, py) and state[j][i] == FREE]
+        for i, j in blocked: state[j][i] = BLOCKED
+        if inlet:
+            found = _shape_route(grid, [(ex, ey, end_dir, 0, None, end_dir in (LEFT, RIGHT))],
+                                 (px, py), d, source, sink)
+        else:
+            found = _shape_route(grid, [(px, py, d, 0, None, d in (LEFT, RIGHT))],
+                                 end, end_dir, source, sink)
+        if found is None or found[1] is not None:
+            for i, j in blocked: state[j][i] = FREE
+            continue
+        path = found[0]
+        goal_dir = path[-1][2]
+        counts = _draw_path(grid, path, _arrow[_entry_side[goal_dir]], None, None, source, sink)
+        for i in range(x, x + L): state[y][i] = FREE
+        grid.block_text(x, y, text)
+        return path, counts, blocked, (x, y, text)
+    return None
+
+
+def _remove_connector(grid, placed, source, sink):
+    """Remove a connector and its line (see `_connector`)."""
+    path, _, blocked, (x, y, text) = placed
+    _erase_path(grid, path, source, sink)
+    chars = grid.chars[y]
+    state = grid.state[y]
+    for i in range(x, x + len(text)):
+        chars[i] = ' '
+        state[i] = FREE
+    for i, j in blocked:
+        if grid.state[j][i] == BLOCKED: grid.state[j][i] = FREE
+
+
 def _branches(grid, source):
     """Return starts that branch off lines from the given source."""
     starts = []
@@ -578,6 +1187,7 @@ def _draw_path(grid, path, arrow, start_junction, end_junction, source, sink):
     W = grid.width
     H = grid.height
     cells = grid.cells.setdefault(source, [])
+    grid.sinks.add(sink)
     crossings = overlaps = bends = jogs = adjacent = 0
     own = set([(x, y) for x, y, _ in path])
     def next_to_line(x, y, horizontal):
@@ -593,10 +1203,12 @@ def _draw_path(grid, path, arrow, start_junction, end_junction, source, sink):
                 and sources[ny][nx] != source and sinks[ny][nx] != sink):
                 return True
         return False
+    sink_cells = grid.sink_cells.setdefault(sink, [])
     def claim(x, y):
         sources[y][x] = source if sources[y][x] in (None, source) else MIXED
         sinks[y][x] = sink if sinks[y][x] in (None, sink) else MIXED
         cells.append((x, y))
+        sink_cells.append((x, y))
     if start_junction:
         x, y = start_junction
         chars[y][x] = '+'
@@ -653,6 +1265,7 @@ class _Layout:
         self.nodes = nodes
         self.edges = edges
         self.internal = [e for e in edges if e.src is not None and e.dst is not None]
+        self.gap_extra = {} # Extra columns before units (streams extended so lines can cross them)
         self.find_paths()
         self.find_loops()
         self.assign_columns()
@@ -976,8 +1589,10 @@ class _Layout:
                     used = set()
                     for edges, score, side, attr in ((n.inlets, in_score, 'L', 'dst_port'),
                                                      (n.outlets, out_score, 'R', 'src_port')):
+                        # Streams from (or to) units in other rows enter (or
+                        # leave) the top or bottom
                         scored = [(score(e), i, e) for i, e in enumerate(edges)]
-                        scored = [i for i in scored if i[0] is not None]
+                        scored = [i for i in scored if i[0] is not None and i[0] < 2]
                         best = min(scored, key=lambda x: (x[0], x[1]))[2] if scored else None
                         if best is not None:
                             setattr(best, attr, (side, 0))
@@ -1046,14 +1661,16 @@ class _Layout:
                     side = vertical
                 (top if side == 'T' else bottom).append((e, attr))
             w = n.width
-            if self.fits(n): # Each stream has its own side (top and bottom at the first letter)
-                positions = [1]
+            if self.fits(n): # Each stream has its own port (no junctions)
+                # Streams on the top (or bottom) enter or leave at different
+                # characters of the unit (with a space between lines)
+                capacity = _port_capacity(w)
                 straight = set([e for e in n.inlets + n.outlets if e.src is not None and e.dst is not None
                                 and (e is self.vertical_outlet(e.src) or e is self.vertical_inlet(e.dst)
                                      or self.leaves_vertically(e))])
                 for side, other in (('T', bottom), ('B', top)):
                     items = top if side == 'T' else bottom
-                    while len(items) > len(positions):
+                    while len(items) > capacity:
                         # Streams going straight up or down keep their side
                         movable = [i for i in items if i[0] not in straight] or items
                         item = movable[-1]
@@ -1066,8 +1683,7 @@ class _Layout:
                         kind = 0 if e.src is None else 2 if e.dst is None else 1
                         return (kind, o.col if o is not None else 0)
                     items.sort(key=key)
-                    if len(items) == 2: offsets = [1, w - 1]
-                    else: offsets = positions[:len(items)]
+                    offsets = _port_offsets(w, len(items))
                     for (e, attr), offset in zip(items, offsets): setattr(e, attr, (side, offset))
                 continue
             # Feeds (and products) on the same side share a single stub
@@ -1092,17 +1708,12 @@ class _Layout:
                     slot = internal[-1]
                     slots[side].remove(slot)
                     slots[other].insert(-1 if slots[other] and slots[other][-1][0][0].dst is None else len(slots[other]), slot)
-            w = max(w, len(slots['T']), len(slots['B'])) # Only widen in extreme cases
+            # Only widen in extreme cases (ports are on the letters of the label)
+            w = max(w, len(slots['T']) + 2, len(slots['B']) + 2)
             for side, items in slots.items():
                 k = len(items)
                 if k == 0: continue
-                stubs = any([e.src is None or e.dst is None for slot in items for e, _ in slot])
-                if k == 1:
-                    offsets = [1]
-                elif k == 2:
-                    offsets = [1, w - 1]
-                else:
-                    offsets = [round(j * (w - 1) / (k - 1)) for j in range(k)]
+                offsets = _port_offsets(w, k)
                 for slot, offset in zip(items, offsets):
                     for e, attr in slot: setattr(e, attr, (side, offset))
             n.interior = w - 2
@@ -1134,8 +1745,8 @@ class _Layout:
     def fits(self, node):
         """
         Return whether every stream of a unit fits directly on the unit (one
-        on each side, the top, and the bottom, at the first letter of the
-        label), so that no junctions ('+') are needed.
+        on each side, and the rest on letters of the label on the top and
+        bottom), so that no junctions ('+') are needed.
         """
         if node.loop: return True
         return len(node.inlets) + len(node.outlets) <= 4
@@ -1242,7 +1853,7 @@ class _Layout:
 
     def row_extent(self, node):
         """Horizontal extent of a node in its row, including feeds and products
-        on its sides and its top band."""
+        on its sides and its bands above and below."""
         left = right = 1
         for (side, _), edges in self.stubs(node).items():
             length = max([len(e.label) for e in edges]) + 3
@@ -1250,9 +1861,7 @@ class _Layout:
             elif side == 'R': right = max(right, length + 1)
         x0 = node.x - left
         x1 = node.x + node.width + right
-        extents = self.band_extents(node)
-        if 'T' in extents:
-            lo, hi = extents['T']
+        for lo, hi in self.band_extents(node).values(): # Feeds and products above and below
             x0 = min(x0, node.x + lo)
             x1 = max(x1, node.x + hi)
         return x0, x1
@@ -1404,6 +2013,8 @@ class _Layout:
                 if side in ('T', 'B'): lines.setdefault(side, []).append(offset)
             for side, offsets in lines.items():
                 x = max(x, stub_end.get((n.row, side), -2) + 3 - min(offsets))
+            # Extra columns before the unit (longer streams from units on its left)
+            x += self.gap_extra.get(n, 0)
             n.x = x
             right = side_edge(n, 'R')
             end = x + n.width
@@ -1506,6 +2117,7 @@ class _Layout:
                     n.x = m.x + delta
                     row_end[n.row] = max(row_end[n.row], self.row_extent(n)[1])
         for n in self.free_nodes: place(n, n_back)
+        self.align_ports()
         width = max(list(row_end.values()) + list(stub_end.values())) + n_back
         # Vertical positions
         row_y = {}
@@ -1532,9 +2144,10 @@ class _Layout:
                         if not below: continue
                         lo, hi = self.band_extents(a)['B']
                         if a.x + lo <= b1 + 1 and b0 - 1 <= a.x + hi:
-                            # Room for the port and a straight line next to it
+                            # A blank row between the labels and units (and room
+                            # for the port and a straight line next to it)
                             room = 2 if vertical else 0
-                            gap = max(gap, below + above + 1 + room)
+                            gap = max(gap, below + above + 2 + room)
                     for a in upper: # Room for lines to turn between units
                         a0, a1 = self.row_extent(a)
                         if a0 <= b1 + 1 and b0 <= a1 + 1: gap = max(gap, self.line_gap(a, b))
@@ -1545,7 +2158,142 @@ class _Layout:
         height = y + 1 + max([self.band_rows(n, 'B') for n in nodes if n.row == rows[-1]]) + n_back
         for n in nodes: n.y = row_y[n.row]
         self.decouple_rows(extra_decoupled)
+        self.face_ports()
         return width, height
+
+    def extensions(self):
+        """
+        Return groups of units to move right (extending the streams from the
+        units on their left) so that lines that could not be drawn in the
+        last layout (or that go far around things in their way) can cross
+        the rows between their ends: for each line, the stream closest to
+        the line in each row between its ends.
+        """
+        groups = []
+        def position(n):
+            return getattr(n, 'x', None), getattr(n, 'y', None)
+        placed = [n for n in getattr(self, 'drawn_nodes', self.nodes) if None not in position(n)]
+        lines = [e for e, _ in getattr(self, 'failed_lines', ())] + getattr(self, 'detours', [])
+        for e in lines:
+            if e.src is None or e.dst is None or None in position(e.src) or None in position(e.dst): continue
+            lo, hi = sorted([e.src.y, e.dst.y])
+            # Columns of the ports of the line
+            x0, x1 = sorted([_port_cell(e.src, e.src_port)[0], _port_cell(e.dst, e.dst_port)[0]])
+            units = []
+            for y in sorted(set([n.y for n in placed if lo < n.y < hi])):
+                # Streams between units side by side in the row (by the unit on the right)
+                gaps = []
+                for n in placed:
+                    if n.y != y: continue
+                    for i in n.inlets:
+                        p = i.src
+                        if (p is not None and p in placed and p.y == y
+                            and i.src_port[0] == 'R' and i.dst_port[0] == 'L'):
+                            gaps.append((p.x + p.width, n.x - 1, n))
+                if not gaps: continue
+                def distance(gap):
+                    a, b, _ = gap
+                    return 0 if a <= x1 and x0 <= b else min(abs(a - x1), abs(b - x0))
+                units.append(min(gaps, key=lambda gap: (distance(gap), gap[0]))[2])
+            if units and units not in groups: groups.append(units)
+        return groups
+
+    def letters(self, node, side, edge):
+        """Return offsets of letters on a side of the unit where a line may
+        enter or leave (with a space to the ports of other streams)."""
+        ports = [e.dst_port[1] for e in node.inlets if e is not edge and e.dst_port and e.dst_port[0] == side]
+        ports += [e.src_port[1] for e in node.outlets if e is not edge and e.src_port and e.src_port[0] == side]
+        return [i for i in range(1, node.width - 1) if all([abs(i - j) >= 2 for j in ports])]
+
+    def other_letters(self, grid, e, path, start, goal, start_dir, goal_dir, source, sink):
+        """
+        Return the path, start, and goal of a line from (or to) other letters
+        of the labels of its units (on the same sides) if it has fewer
+        elbows (then the shortest), or None. The ports of the line are moved
+        to those letters.
+        """
+        def bends(path):
+            return sum([path[i][2] != path[i + 1][2] for i in range(len(path) - 1)])
+        def cost(path):
+            return (bends(path), len(path))
+        current = (float('inf'), 0) if path is None else cost(path)
+        gx, gy = goal
+        x, y = start
+        if current[0] <= _minimum_bends(x, y, start_dir, gx, gy, goal_dir): return None
+        src_side, src_offset = e.src_port
+        dst_side, dst_offset = e.dst_port
+        if src_side in ('T', 'B'):
+            offsets = self.letters(e.src, src_side, e)
+            starts = [_port_cell(e.src, (src_side, i)) for i in offsets]
+        else:
+            starts = [start]
+        if dst_side in ('T', 'B'):
+            offsets = self.letters(e.dst, dst_side, e)
+            goals = [_port_cell(e.dst, (dst_side, i)) for i in offsets]
+        else:
+            goals = [goal]
+        state = grid.state
+        free = [(x, y) for x, y in starts + goals
+                if grid.inside(x, y) and state[y][x] == FREE and grid.chars[y][x] == ' ']
+        free = set(free) | set([start, goal])
+        options = [(x, y, start_dir, 0, None, start_dir in (LEFT, RIGHT)) for x, y in starts if (x, y) in free]
+        best = None
+        for g in goals:
+            if g not in free: continue
+            found = _shape_route(grid, options, g, goal_dir, source, sink)
+            if found is None: continue
+            c = cost(found[0])
+            if c[0] < current[0] and (best is None or c < best[0]): best = (c, found[0], g)
+        if best is None: return None
+        _, path, goal = best
+        x, y, _ = path[0]
+        start = (x, y)
+        if src_side in ('T', 'B'): e.src_port = (src_side, x - e.src.x)
+        if dst_side in ('T', 'B'): e.dst_port = (dst_side, goal[0] - e.dst.x)
+        return path, start, goal
+
+    def face_ports(self):
+        """
+        Streams between units side by side in a row that go to the unit on
+        the left leave the left side and enter the right side of that unit
+        (when both sides are free).
+        """
+        def free(node, side):
+            return not any([e.dst_port[0] == side for e in node.inlets if e.dst_port]
+                           + [e.src_port[0] == side for e in node.outlets if e.src_port])
+        for e in self.internal:
+            src = e.src
+            dst = e.dst
+            if (src.loop or dst.loop or src.y != dst.y or dst.x + dst.width >= src.x
+                or (e.src_port[0], e.dst_port[0]) == ('L', 'R')): continue
+            if any([n.x is not None and n.y == src.y and dst.x < n.x < src.x for n in self.nodes]): continue
+            if free(src, 'L') and free(dst, 'R'):
+                e.src_port = ('L', 0)
+                e.dst_port = ('R', 0)
+
+    def align_ports(self):
+        """
+        Move the ports of lines between the bottom of a unit and the top of
+        a unit right below it (or the other way around) to letters of the
+        labels where the line goes straight, if any. Ports on the same side
+        keep their order and a space between them.
+        """
+        for e in self.internal:
+            if not _facing(e) or e.src.x is None or e.dst.x is None: continue
+            if self.manifold(e.src) and e.src_port == ('R', 0): continue
+            if e is self.vertical_inlet(e.dst): continue
+            a = e.src.x + e.src_port[1]
+            b = e.dst.x + e.dst_port[1]
+            if a == b: continue
+            for node, attr, column in ((e.dst, 'dst_port', a), (e.src, 'src_port', b)):
+                side, offset = getattr(e, attr)
+                new = column - node.x
+                if not 1 <= new <= node.width - 2: continue # Only letters of the label
+                others = [i.dst_port[1] for i in node.inlets if i is not e and i.dst_port and i.dst_port[0] == side]
+                others += [i.src_port[1] for i in node.outlets if i is not e and i.src_port and i.src_port[0] == side]
+                if all([abs(o - new) >= 2 and (o < offset) == (o < new) for o in others]):
+                    setattr(e, attr, (side, new))
+                    break
 
     def decouple_rows(self, extra_rows):
         """
@@ -1570,8 +2318,10 @@ class _Layout:
             return rows if node.x + lo <= b1 + 1 and b0 - 1 <= node.x + hi else 0
         def gap(upper, lower, extra):
             vertical = self.uses_side(upper, 'B') or self.uses_side(lower, 'T')
-            bands = band(upper, 'B', lower) + band(lower, 'T', upper) + 1
-            if vertical and bands > 1: bands += 2 # Room for the port and a straight line
+            bands = band(upper, 'B', lower) + band(lower, 'T', upper)
+            if bands: # A blank row between the labels and units
+                bands += 2
+                if vertical: bands += 2 # Room for the port and a straight line
             return max(3 if vertical else 2, bands, self.line_gap(upper, lower)) + extra
         for sign in (-1, 1):
             rows = sorted(set([n.row for n in nodes if n.row * sign > 0]), key=abs)
@@ -1655,8 +2405,14 @@ class _Layout:
             own.extend(cells)
         erase()
         options = [(*start, start_dir, 0, None, start_dir in (LEFT, RIGHT))]
-        new, start_junction, end_junction = _route(grid, options, goal, goal_dir, True, source, sink)
         def turns(p): return sum([p[i][2] != p[i + 1][2] for i in range(len(p) - 1)])
+        # Only shorter routes (or routes with fewer turns) without overlaps
+        # are kept, so routes that cost more than the old one (with room for
+        # its crossings and lines next to it) are not searched
+        limit = (len(path) + BEND_COST * turns(path) + CROSS_COST * counts[0]
+                 + ADJACENT_COST * (2 * counts[4] + 2))
+        new, start_junction, end_junction = _route(grid, options, goal, goal_dir, True, source, sink,
+                                                   limit, False, False)
         better = (new is not None and start_junction is None and end_junction is None
                   and (len(new), turns(new)) < (len(path), turns(path)))
         if not better:
@@ -1710,10 +2466,10 @@ class _Layout:
         right = used[-1]
         for feed, y, x, text, index in drawn_text:
             if feed:
-                label = text[:-2] if text.endswith(('->', '-+')) else text
+                label = text[:-2] if text.endswith(('->', '-+', '--')) else text
                 start = x
             else:
-                prefix = '+->' if text.startswith('+->') else '->' if text.startswith('->') else ''
+                prefix = text[:3] if text.startswith(('+->', '-->')) else '->' if text.startswith('->') else ''
                 label = text[len(prefix):]
                 start = x + len(prefix)
             name = names.get(label)
@@ -1739,6 +2495,7 @@ class _Layout:
     def draw(self, extra):
         width, height = self.position(extra)
         grid = _Grid(width, height)
+        grid.search_limit = getattr(self, 'search_limit', None)
         nodes = self.nodes
         for n in nodes:
             grid.block_text(n.x, n.y, n.text())
@@ -1781,7 +2538,9 @@ class _Layout:
                         if yy != y and yy not in rows: grid.block_text(x, yy, '|')
                     if y not in rows: grid.block_text(x, y, '+')
                     for label, yy in zip(labels, rows):
-                        text = label + '-+'
+                        # Feeds at the ends of the bus turn (elbows are not junctions)
+                        elbow = yy != y and yy in (rows[0], rows[-1])
+                        text = label + ('--' if elbow else '-+')
                         draw_label(True, x - len(text) + 1, yy, text)
                     continue
                 sign = -1 if side == 'T' else 1
@@ -1802,15 +2561,16 @@ class _Layout:
                 else:
                     grid.block_text(x, y, '|')
                     grid.block_text(x, y + sign, '|')
-                # Comb
+                # Comb (the bus first, so the space kept around labels leaves it be)
+                for k in range(1, N): grid.block_text(x, y + sign * (1 + 2 * k), '|')
                 for k, label in enumerate(labels):
                     yy = y + sign * (2 + 2 * k)
-                    if k: grid.block_text(x, yy - sign, '|')
+                    elbow = k == N - 1 # The last one turns (elbows are not junctions)
                     if feed:
-                        text = label + '-+'
+                        text = label + ('--' if elbow else '-+')
                         draw_label(True, x - len(text) + 1, yy, text)
                     else:
-                        draw_label(False, x, yy, '+->' + label)
+                        draw_label(False, x, yy, ('-->' if elbow else '+->') + label)
         # Right manifolds
         drawn = set() # Streams drawn as part of a manifold
         starts = {} # Start cell, direction, and source of lines from manifolds
@@ -1834,11 +2594,11 @@ class _Layout:
             up = any([not (e.dst_port[0] == 'B' or e.dst.row > n.row) for e in recycles])
             down = any([e.dst_port[0] == 'B' or e.dst.row > n.row for e in recycles])
             for e, offset in offsets.items():
+                # A line leaving an end of the bus is a corner, not a junction
+                corner = (offset == lo < 0 and not up) or (offset == hi > 0 and not down)
                 if e.dst is None:
-                    draw_label(False, x, n.y + offset, '+->' + e.label)
+                    draw_label(False, x, n.y + offset, ('-->' if corner else '+->') + e.label)
                 else:
-                    # A line to a unit leaving an end of the bus is a corner, not a junction
-                    corner = (offset == lo < 0 and not up) or (offset == hi > 0 and not down)
                     grid.block_text(x, n.y + offset, '-' if corner else '+')
                     cell = (x + 1, n.y + offset)
                     starts[e] = (cell, RIGHT, (n, cell))
@@ -1870,68 +2630,73 @@ class _Layout:
         # shortened later count as their best case, with no loss; the elbows
         # of a loop may be at its units, so its lines may have none)
         bound = getattr(self, 'bound', None)
-        lower = grid.collisions
-        crossings = overlaps = bends = jogs = adjacent = failed = 0
+        totals = {'lower': grid.collisions, 'crossings': 0, 'overlaps': 0, 'bends': 0,
+                  'jogs': 0, 'adjacent': 0, 'failed': 0}
         drawn_lines = {}
         paths = {}
         used = set()
         connected = set() # Sources and sinks already connected by a line
-        for e, start, goal in ports:
-            if bound is not None and lower > bound + 1e-9:
-                # The loss can only get worse than a previous trial
-                return None, (lower, *[float('inf')] * 5)
-            if not (grid.inside(*start) and grid.inside(*goal)):
-                failed += 1
-                lower += FAILED_ERROR
-                continue
-            if grid.chars[start[1]][start[0]] != ' ' or grid.chars[goal[1]][goal[0]] != ' ':
-                failed += 1 # Port on top of text
-                lower += FAILED_ERROR
-                continue
+        recycles_drawn = {} # Lines of recycles (they may be pushed out of the way of other lines)
+        def endpoints(e):
             if e in starts:
                 _, start_dir, source = starts[e]
             else:
                 start_dir = _outward[e.src_port[0]]
-                source = (e.src, e.src_port)
-            sink = (e.dst, e.dst_port)
-            if (source, sink) in connected: continue # Same line as another stream
-            connected.add((source, sink))
-            goal_dir = _inward[e.dst_port[0]]
+                # Lines from (or to) the same side of a unit may branch off
+                # (or merge into) each other at junctions
+                source = (e.src, e.src_port[0])
+            return start_dir, source, (e.dst, e.dst_port[0]), _inward[e.dst_port[0]]
+        self.failed_lines = failed_lines = [] # Lines that could not be drawn (stream, reason)
+        self.detours = detours = [] # Lines that go far around things in their way
+        self.excess = 0 # Cost of lines beyond their shortest routes (cells and bends)
+        self.drawn_nodes = list(self.nodes)
+        def fail(e, reason):
+            failed_lines.append((e, reason))
+            totals['failed'] += 1
+            totals['lower'] += FAILED_ERROR
+        def route(e, start, goal, start_dir, source, sink, goal_dir, start_free, goal_open):
             options = _branches(grid, source)
-            if start not in used:
+            if start_free:
                 options.append((*start, start_dir, 0, None, start_dir in (LEFT, RIGHT)))
                 grid.state[start[1]][start[0]] = FREE
-            goal_open = goal not in used
             if goal_open: grid.state[goal[1]][goal[0]] = FREE
             path = start_junction = end_junction = None
             if e.back:
-                if goal_open and start not in used: # Recycles follow the rule
+                if goal_open and start_free: # Recycles follow the rule
                     path, steps = _recycle_route(grid, start, start_dir, goal, goal_dir, source, sink)
                 if path is None or steps: unreached.add(e) # Not the shortest path by rule
             if path is None: # Otherwise, search for the best path
+                # Once an overlap (an error) would make this layout worse
+                # than a previous trial, lines that overlap are not searched
+                overlaps = bound is None or totals['lower'] + 1 <= bound + 1e-9
                 path, start_junction, end_junction = _route(
-                    grid, options, goal, goal_dir, goal_open, source, sink
+                    grid, options, goal, goal_dir, goal_open, source, sink, None, overlaps
                 )
-            if path is not None:
-                if start_junction is None: used.add(start)
-                if end_junction is None: used.add(goal)
+            return path, start_junction, end_junction
+        def reserve(start, goal):
             for x, y in (start, goal): # Keep reserving ports that are not used yet
                 if (x, y) not in used and grid.state[y][x] == FREE: grid.state[y][x] = BLOCKED
-            if path is None:
-                failed += 1
-                lower += FAILED_ERROR
-                continue
+        def commit(e, path, start_junction, end_junction, source, sink, start, start_dir, goal, goal_dir):
+            if start_junction is None:
+                used.add(start)
+                grid.state[start[1]][start[0]] = FREE
+            if end_junction is None:
+                used.add(goal)
+                grid.state[goal[1]][goal[0]] = FREE
             c, o, b, j, a = _draw_path(grid, path, _arrow[e.dst_port[0]],
                                        start_junction, end_junction, source, sink)
             if not ((e.back or e.src.loop or e.dst.loop) and not (start_junction or end_junction)):
-                lower += o + j + a + CROSSING_ERROR * c + BEND_ERROR * b # Not shortened later
-            drawn_lines[e] = (path, start_junction, end_junction, source, sink,
-                              (c, o, b, j, a), start, start_dir, goal, goal_dir)
-            crossings += c
-            overlaps += o
-            bends += b
-            jogs += j
-            adjacent += a
+                totals['lower'] += o + j + a + CROSSING_ERROR * c + BEND_ERROR * b # Not shortened later
+            else: # Lines shortened later never overlap other lines
+                totals['lower'] += o
+            drawn_lines[e] = info = (path, start_junction, end_junction, source, sink,
+                                     (c, o, b, j, a), start, start_dir, goal, goal_dir)
+            if e.back and not (start_junction or end_junction): recycles_drawn[e] = info
+            totals['crossings'] += c
+            totals['overlaps'] += o
+            totals['bends'] += b
+            totals['jogs'] += j
+            totals['adjacent'] += a
             paths[e] = [(x, y) for x, y, _ in path]
             # Keep other lines from crossing right next to ports and arrows
             if start_junction is None and e.src_port[0] in ('L', 'R'):
@@ -1940,6 +2705,236 @@ class _Layout:
             if end_junction is None and e.dst_port[0] in ('L', 'R') and len(path) > 1:
                 x, y, _ = path[-2]
                 grid.state[y][x] = BLOCKED
+            reserve(start, goal)
+        def erase(e):
+            # Remove the line of a recycle (its ports stay reserved)
+            info = drawn_lines.pop(e)
+            del paths[e]
+            del recycles_drawn[e]
+            path, _, _, source, sink, (c, o, b, j, a), start, _, goal, _ = info
+            _erase_path(grid, path, source, sink)
+            totals['crossings'] -= c
+            totals['overlaps'] -= o
+            totals['bends'] -= b
+            totals['jogs'] -= j
+            totals['adjacent'] -= a
+            totals['lower'] -= o
+            for x, y in (start, goal): grid.state[y][x] = BLOCKED
+            return info
+        def redraw(e, info):
+            path, start_junction, end_junction, source, sink, _, start, start_dir, goal, goal_dir = info
+            commit(e, path, start_junction, end_junction, source, sink, start, start_dir, goal, goal_dir)
+        def cost(path):
+            return len(path) - 1 + BEND_COST * sum([path[i][2] != path[i + 1][2] for i in range(len(path) - 1)])
+        self.connectors = connectors = [] # Streams split between connectors
+        def place(e, attr, cell, direction):
+            # Place the connector of one end of a stream: at its port, or else
+            # at another free letter on the top or bottom of the unit, or a
+            # free side (lines of connectors are new, so they may meet any
+            # letter or free side)
+            inlet = attr == 'src_port' # The line enters the connector
+            node = e.src if inlet else e.dst
+            text = '[' + (e.dst if inlet else e.src).label.strip() + '*]'
+            port = getattr(e, attr)
+            options = [] if cell in used else [(cell, direction, port)] # Ports shared with other lines are taken
+            for side in ('T', 'B'):
+                for i in self.letters(node, side, e):
+                    c = _port_cell(node, (side, i))
+                    if (c == cell or c in used or not grid.inside(*c)
+                        or grid.chars[c[1]][c[0]] != ' '): continue
+                    options.append((c, _outward[side] if inlet else _inward[side], (side, i)))
+            for side in ('L', 'R'):
+                if any([i is not e and i.dst_port and i.dst_port[0] == side for i in node.inlets]): continue
+                if any([i is not e and i.src_port and i.src_port[0] == side for i in node.outlets]): continue
+                c = _port_cell(node, (side, 0))
+                if c == cell or c in used or not grid.inside(*c) or grid.chars[c[1]][c[0]] != ' ': continue
+                options.append((c, _outward[side] if inlet else _inward[side], (side, 0)))
+            for c, d, p in options:
+                x, y = c
+                old = grid.state[y][x]
+                grid.state[y][x] = FREE
+                key = (node, p[0])
+                if inlet:
+                    ends = (key, ('*', e))
+                    placed = _connector(grid, c, d, text, True, *ends)
+                else:
+                    ends = (('*', e, 'source'), key)
+                    placed = _connector(grid, c, d, text, False, *ends)
+                if placed is not None:
+                    used.add(c)
+                    setattr(e, attr, p)
+                    return placed, ends, c, old, port
+                grid.state[y][x] = old
+            return None
+        def connect(e, start, start_dir, source, goal, goal_dir, sink):
+            # Split the stream between connectors: [sink*] right next to the
+            # source and [source*] right next to the sink (instead of a line
+            # around the source); return whether there was room for both
+            first = place(e, 'src_port', start, start_dir)
+            if first is None: return False
+            second = place(e, 'dst_port', goal, goal_dir)
+            if second is None:
+                placed, ends, (x, y), old, port = first
+                _remove_connector(grid, placed, *ends)
+                grid.state[y][x] = old
+                used.discard((x, y))
+                e.src_port = port
+                return False
+            cells = []
+            for (path, (c, o, b, j, a), _, _), *_ in (first, second):
+                totals['lower'] += o + j + a + CROSSING_ERROR * c + BEND_ERROR * b
+                totals['crossings'] += c
+                totals['overlaps'] += o
+                totals['bends'] += b
+                totals['jogs'] += j
+                totals['adjacent'] += a
+                cells.extend([(x, y) for x, y, _ in path])
+            totals['lower'] += CONNECTOR_ERROR
+            paths[e] = cells
+            connectors.append(e)
+            return True
+        def wraps(e, path):
+            # Lines that go around the source: right above it and later
+            # right below it (in its columns), or the other way around
+            src = e.src
+            x0 = src.x
+            x1 = x0 + src.width - 1
+            above = below = False
+            for x, y, _ in path:
+                if x0 <= x <= x1:
+                    if y < src.y: above = True
+                    elif y > src.y: below = True
+            return above and below
+        for e, start, goal in ports:
+            if bound is not None and totals['lower'] > bound + 1e-9:
+                # The loss can only get worse than a previous trial
+                return None, (totals['lower'], *[float('inf')] * 5)
+            if not (grid.inside(*start) and grid.inside(*goal)):
+                fail(e, 'outside')
+                continue
+            if ((start not in used and grid.chars[start[1]][start[0]] != ' ')
+                or (goal not in used and grid.chars[goal[1]][goal[0]] != ' ')):
+                # Port on top of text (ports used by other lines are shared:
+                # lines branch off or merge into them)
+                fail(e, 'text')
+                continue
+            start_dir, source, sink, goal_dir = endpoints(e)
+            if (source, sink) in connected: continue # Same line as another stream
+            connected.add((source, sink))
+            start_free = start not in used
+            goal_open = goal not in used
+            splittable = start_free and goal_open and e not in starts
+            if (splittable and e.src.x <= goal[0] < e.src.x + e.src.width
+                and ((start_dir == UP and goal[1] > e.src.y) or (start_dir == DOWN and goal[1] < e.src.y))
+                and connect(e, start, start_dir, source, goal, goal_dir, sink)):
+                # The line would have to wrap around the source (it leaves
+                # the top and ends right below it, or the other way around)
+                continue
+            path, start_junction, end_junction = route(e, start, goal, start_dir, source, sink,
+                                                       goal_dir, start_free, goal_open)
+            if (not e.back and start_free and goal_open and start_junction is None
+                and end_junction is None and e not in starts):
+                # Lines on the top or bottom of units may use other letters of
+                # the labels if they bend less
+                found = self.other_letters(grid, e, path, start, goal, start_dir, goal_dir, source, sink)
+                if found is not None:
+                    path, start, goal = found
+            pushed = []
+            removed = {}
+            if not e.back and recycles_drawn and start_free and goal_open:
+                # Recycles in the way of a line may be pushed out (their
+                # lines get longer) instead of going around them
+                gx, gy = goal
+                x, y = start
+                least = abs(gx - x) + abs(gy - y) + BEND_COST * _minimum_bends(x, y, start_dir, gx, gy, goal_dir)
+                if path is None:
+                    current = float('inf')
+                else:
+                    current = cost(path) + (JUNCTION_COST if start_junction or end_junction else 0)
+                if current > least + RECYCLE_PUSH_COST:
+                    removed = {r: erase(r) for r in list(recycles_drawn)}
+                    for x, y in (start, goal): grid.state[y][x] = FREE
+                    found = _shape_route(grid, [(*start, start_dir, 0, None, start_dir in (LEFT, RIGHT))],
+                                         goal, goal_dir, source, sink)
+                    displaced = []
+                    if found is not None:
+                        cells = set()
+                        for x, y, _ in found[0]:
+                            cells.update(((x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)))
+                        displaced = [r for r, info in removed.items()
+                                     if any([(x, y) in cells for x, y, _ in info[0]])]
+                    if found is not None and cost(found[0]) + RECYCLE_PUSH_COST * len(displaced) < current:
+                        path, start_junction, end_junction = found[0], None, None
+                        pushed = displaced
+                    for r, info in removed.items():
+                        if r not in pushed: redraw(r, info)
+                    for x, y in (start, goal): grid.state[y][x] = FREE
+            # Connectors may take other letters when ports are shared
+            splittable = e not in starts and not pushed
+            if (splittable and (path is None or wraps(e, path))
+                and connect(e, start, start_dir, source, goal, goal_dir, sink)):
+                # Lines that wrap around the source (or cannot be drawn)
+                # are split between connectors
+                continue
+            if path is None:
+                reserve(start, goal)
+                fail(e, 'route')
+            else:
+                saved = dict(totals)
+                junctions = [] # Cells of junctions as they were (to take the line back)
+                for cell in (start_junction, end_junction):
+                    if cell is None: continue
+                    x, y = cell[:2]
+                    junctions.append((x, y, grid.chars[y][x], grid.state[y][x], grid.orientation[y][x],
+                                      grid.source[y][x], grid.sink[y][x]))
+                commit(e, path, start_junction, end_junction, source, sink, start, start_dir, goal, goal_dir)
+                c, o, b, j, a = drawn_lines[e][5]
+                # Lines of recycles may lose jogs and lines next to others
+                # when they are shortened later (overlaps stay; lines with
+                # junctions are not shortened)
+                shortened = (e.back or e.src.loop or e.dst.loop) and not junctions
+                errors = o if shortened else o + j + a
+                if errors and splittable:
+                    # Lines that break the rules are split between connectors
+                    # (connectors are better than any error)
+                    del drawn_lines[e], paths[e]
+                    recycles_drawn.pop(e, None)
+                    _erase_path(grid, path, source, sink)
+                    for x, y, char, s, orientation, src, snk in junctions:
+                        grid.chars[y][x] = char
+                        grid.state[y][x] = s
+                        grid.orientation[y][x] = orientation
+                        grid.source[y][x] = src
+                        grid.sink[y][x] = snk
+                    totals.update(saved)
+                    for cell, junction in ((start, start_junction), (goal, end_junction)):
+                        if junction is not None: continue
+                        used.discard(cell)
+                        grid.state[cell[1]][cell[0]] = BLOCKED
+                    if connect(e, start, start_dir, source, goal, goal_dir, sink): continue
+                    commit(e, path, start_junction, end_junction, source, sink, start, start_dir, goal, goal_dir)
+                if start_junction is None and end_junction is None:
+                    x, y = start
+                    gx, gy = goal
+                    least = abs(gx - x) + abs(gy - y) + BEND_COST * _minimum_bends(x, y, start_dir, gx, gy, goal_dir)
+                    excess = cost(path) - least
+                    self.excess += excess
+                    if excess > DETOUR: detours.append(e)
+            for r in pushed: # Recycles pushed out of the way go around the new line
+                _, _, _, r_source, r_sink, _, r_start, r_start_dir, r_goal, r_goal_dir = removed[r]
+                r_path, r_sj, r_ej = route(r, r_start, r_goal, r_start_dir, r_source, r_sink,
+                                           r_goal_dir, True, True)
+                if r_path is None:
+                    reserve(r_start, r_goal)
+                    fail(r, 'pushed')
+                else:
+                    commit(r, r_path, r_sj, r_ej, r_source, r_sink, r_start, r_start_dir, r_goal, r_goal_dir)
+        crossings = totals['crossings']
+        overlaps = totals['overlaps']
+        bends = totals['bends']
+        jogs = totals['jogs']
+        adjacent = totals['adjacent']
+        failed = totals['failed']
         # Shorten recycles (fewer cells and turns) without changing anything else
         for e, info in list(drawn_lines.items()):
             if not (e.back or e.src.loop or e.dst.loop): continue
@@ -1956,6 +2951,29 @@ class _Layout:
                 elif i == 3: jogs += value - old
                 else: adjacent += value - old
             paths[e] = [(x, y) for x, y, _ in path]
+            drawn_lines[e] = (path, start_junction, end_junction, source, sink, counts_new,
+                              start, start_dir, goal, goal_dir)
+        # Lines of recycles that still break the rules (once shortened) are
+        # split between connectors (connectors are better than any error)
+        for e, info in list(drawn_lines.items()):
+            path, start_junction, end_junction, source, sink, counts, start, start_dir, goal, goal_dir = info
+            c, o, b, j, a = counts
+            if not (o or j or a) or start_junction or end_junction or e in starts: continue
+            del drawn_lines[e], paths[e]
+            recycles_drawn.pop(e, None)
+            _erase_path(grid, path, source, sink)
+            for cell in (start, goal):
+                used.discard(cell)
+                grid.state[cell[1]][cell[0]] = BLOCKED
+            saved = dict(totals)
+            if connect(e, start, start_dir, source, goal, goal_dir, sink):
+                crossings += totals['crossings'] - saved['crossings'] - c
+                overlaps += totals['overlaps'] - saved['overlaps'] - o
+                bends += totals['bends'] - saved['bends'] - b
+                jogs += totals['jogs'] - saved['jogs'] - j
+                adjacent += totals['adjacent'] - saved['adjacent'] - a
+            else: # No room for connectors
+                commit(e, path, start_junction, end_junction, source, sink, start, start_dir, goal, goal_dir)
         outside = 0
         active = set(self.nodes)
         for origin, chain, target in self.loops:
@@ -1980,26 +2998,34 @@ class _Layout:
         self.restore_names(grid, drawn_text, labels_drawn)
         # Labels must only touch their own arrow or stub
         touching_labels = 0
+        touched = [] # Labels touched (to inspect layouts)
         chars = grid.chars
         H, W = chars.shape
         for feed, y, x, text, index in drawn_text:
+            before = touching_labels
             _, a, b = labels_drawn[feed][index]
-            label = text[:-2] if feed and text.endswith(('->', '-+')) else text
-            if not feed: label = text[3:] if text.startswith('+->') else text[2:] if text.startswith('->') else text
+            label = text[:-2] if feed and text.endswith(('->', '-+', '--')) else text
+            if not feed: label = text[3:] if text.startswith(('+->', '-->')) else text[2:] if text.startswith('->') else text
             stub = label == text # Feeds/products on stubs (the stub touches the label)
+            # Feeds/products on a bus (combs and manifolds) touch it at their junction
+            bus = (text.endswith(('-+', '--')) if feed else text.startswith(('+->', '-->')))
             lo = max(a - 1, 0)
             hi = max(min(b + 2, W), lo)
             for j in (y - 1, y + 1):
                 if not 0 <= j < H: continue
                 segment = chars[j, lo:hi]
                 touching_labels += int((segment != ' ').sum())
-                if stub: # Except the stub
+                if stub or bus: # Except the stub (or the bus)
                     i = (b if feed else a) - lo
                     if 0 <= i < segment.size and segment[i] in ('|', '^', 'v'): touching_labels -= 1
             i = a - 1 if feed else b + 1
             if 0 <= i < W and chars[y, i] != ' ': touching_labels += 1
+            if touching_labels > before: touched.append((text, y, a))
         text = grid.render()
         self.tags = grid.tags
+        self.paths = paths
+        self.drawn_lines = drawn_lines # Lines drawn (path, junctions, ends, counts, ports)
+        self.capped = grid.capped
         lines = text.splitlines()
         # Feeds (or products) on rows right next to each other
         crowded = 0
@@ -2028,8 +3054,15 @@ class _Layout:
         # Errors in the rules (layouts with any are never good enough to stop trying others)
         self.rule_errors = (overlaps + jogs + adjacent + outside + crowded + touching + grid.collisions
                             + beside + failed + touching_labels)
+        # Errors of the last layout drawn by kind (to inspect layouts)
+        self.error_counts = {
+            'overlaps': overlaps, 'jogs': jogs, 'adjacent': adjacent, 'outside': outside,
+            'crowded': crowded, 'touching': touching, 'collisions': grid.collisions,
+            'beside': beside, 'failed': failed, 'touching_labels': touching_labels,
+            'collided': list(grid.collided), 'touched': touched,
+        }
         errors = (overlaps + jogs + adjacent + outside + crowded + touching + grid.collisions + beside
-                  + FAILED_ERROR * failed + JUNCTION_ERROR * junctions + CROSSING_ERROR * crossings
+                  + FAILED_ERROR * failed + CONNECTOR_ERROR * len(connectors) + JUNCTION_ERROR * junctions + CROSSING_ERROR * crossings
                   + BEND_ERROR * bends + STRETCH_ERROR * stretch + touching_labels)
         height = len(lines)
         width = max([len(i) for i in lines], default=0)
@@ -2101,19 +3134,26 @@ class _Layout:
         spacing of the whole flowsheet. The best layout is the one with the
         fewest errors (overlapping lines, jogs, lines right next to each other,
         lines outside recycle loops they do not enclose, failed connections,
-        and label collisions; each junction counts as 0.2 errors, each crossing
-        as 0.3 errors, and each turn in a recycle loop as 0.5 errors), then the
+        and label collisions), then the fewest streams split between
+        connectors (each just under one error), then the fewest junctions,
+        crossings, and turns (tiny fractions of an error), then the
         shortest recycle loops (cells from the first to the last unit of
         recycle branches), then the smallest height, the fewest crossings,
         the smallest width, and the fewest bends.
         """
         n_loops = self.n_loops
+        # Trials only search so far for lines that do not fit simple shapes
+        # (lines that take longer are counted as lines that could not be
+        # drawn, so layouts with simple lines are preferred)
+        self.search_limit = SEARCH_LIMIT
         default = [-1] * n_loops + [1] * (len(self.groups) - n_loops)
         signs = list(default)
         self.tight = set()
         self.row_extra = {}
         self.roomy = {}
         self.anchors = anchors = {}
+        self.gap_extra = gap_extra = {}
+        tried_extensions = set()
         self.sides = chosen_sides = {}
         spacing = SPACINGS[0]
         active = set(self.main)
@@ -2131,7 +3171,34 @@ class _Layout:
         sets = {}
         for i, group in enumerate(self.groups):
             if group: sets.setdefault(find(i), []).append(i)
-        order = sorted(sets.values(), key=lambda s: min([n.order for i in s for n in self.groups[i]]))
+        # The main line sets the stage: recycle branches that leave and go
+        # back to the main line are added first; then other branches, each
+        # followed by its own recycle branches (added the same way)
+        main = set(self.main)
+        def first_order(key):
+            return min([n.order for i in sets[key] for n in self.groups[i]])
+        def priority(key):
+            units = set([n for i in sets[key] for n in self.groups[i]])
+            branches = [(first, last) for first, members, last, _ in self.recycle_branches
+                        if not units.isdisjoint(members)]
+            if not branches: # An independent branch
+                return (1, first_order(key), 0, first_order(key))
+            ends = [n for first, last in branches for n in (first, last)
+                    if n is not None and n not in main and n not in units and n in owner]
+            if not ends: # Recycle branches of the main line (or of this branch)
+                return (0 if all([n is None or n in main for f, l in branches for n in (f, l)]) else 1,
+                        first_order(key), 0, first_order(key))
+            # Recycle branches of another branch are added with it
+            return (1, first_order(find(owner[ends[0]])), 1, first_order(key), find(owner[ends[0]]))
+        # Independent branches are added together with their recycle
+        # branches (a block decided as a whole before it is merged with the
+        # rest of the flowsheet)
+        blocks = {}
+        for key in sorted(sets, key=priority):
+            p = priority(key)
+            root = p[4] if len(p) > 4 and p[4] in sets else key
+            blocks.setdefault(root, []).extend(sets[key])
+        order = list(blocks.values())
         def trial(*args):
             # Render with the loss of the best trial so far as a bound (the
             # trial stops once its loss can only be worse); return the score
@@ -2250,6 +3317,36 @@ class _Layout:
                     del anchors[n]
                 else:
                     anchors[n] = previous
+            # Extend streams in the way of lines that could not be drawn
+            # (more '-' between units side by side, so that the lines can
+            # cross them); keep extensions that lower the loss
+            # (also when the layout has no errors: lines may still go far
+            # around streams in their way)
+            # Extensions are kept if they add no errors to the rules, recycle
+            # loops are not longer, and lines go less far around things (a
+            # crossing is better than a longer line)
+            text, score = self.render(tuple(signs), spacing, active)
+            if self.failed_lines or self.detours: # Connectors take priority over extensions
+                current = (self.rule_errors, score[1], self.excess, score)
+                for units in self.extensions():
+                    key = frozenset(units)
+                    if key in tried_extensions: continue # Tried when adding another branch
+                    tried_extensions.add(key)
+                    previous = dict(gap_extra)
+                    chosen = None
+                    for amount in EXTENSIONS:
+                        for n in units: gap_extra[n] = previous.get(n, 0) + amount
+                        text, score = self.render(tuple(signs), spacing, active)
+                        errors, length, excess, _ = current
+                        if self.rule_errors <= errors and score[1] <= length and self.excess < excess:
+                            current = (self.rule_errors, score[1], self.excess, score)
+                            chosen = amount
+                    gap_extra.clear()
+                    gap_extra.update(previous)
+                    if chosen is not None:
+                        for n in units: gap_extra[n] = previous.get(n, 0) + chosen
+                        best = current[3]
+                        optimal = self.optimal(best)
         # Recycles between units of the main line that do not reach their
         # shortest path over it try going under it
         best = None
@@ -2272,10 +3369,21 @@ class _Layout:
             text, score, optimal = trial(tuple(signs), spacing)
             if best is None or score < best:
                 best = score
-                result = (text, self.tags)
+                result = (text, self.tags, spacing, self.capped,
+                          dict(self.error_counts), list(self.failed_lines), self.paths)
                 if optimal: break
+        self.search_limit = None
+        if result[3]: # Lines that were too long to search are searched to the end
+            text, score = self.render(tuple(signs), result[2])
+            result = (text, self.tags, spacing, 0, dict(self.error_counts), list(self.failed_lines), self.paths)
+        # Errors of the layout chosen (to inspect it)
+        self.error_counts = result[4]
+        self.failed_lines = result[5]
+        self.paths = result[6] # Cells of the line of each stream
         self.roomy = {}
         self.anchors = {}
+        self.extended = {n.label: k for n, k in self.gap_extra.items()} # Streams extended (to inspect the layout)
+        self.gap_extra = {}
         self.sides = {}
         self.recycle_cells = result[1]
         return result[0]
@@ -2354,6 +3462,14 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
     are distinguished with numbers. Unit labels shorter than 2 characters are
     padded with spaces on the right.
 
+    Lines that would wrap around their sources (going above the source and
+    later below it, or the other way around) are not drawn. Instead, the
+    stream leaves the source into a connector named after the sink
+    (``[sink*]``), and enters the sink from a connector named after the
+    source (``[source*]``). Connectors are placed in free space right next
+    to the ports (see `_connector`); streams that cannot be drawn at all
+    are also split between connectors when there is room.
+
     """
     nodes = list(nodes)
     unit_labels = _stream_labels([name for _, name in nodes], unit_label_length)
@@ -2397,10 +3513,12 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
         n.outlets.sort(key=lambda e: e.src_index)
         n.finalize()
     # Unconnected sections are drawn separately (units without connections
-    # to other units are drawn together)
+    # to other units are drawn together; units without any streams are
+    # added at the very end, once everything else is in place)
     sections = []
     singles = []
-    seen = set()
+    bare = [n for n in node_list if not (n.inlets or n.outlets)]
+    seen = set(bare)
     for n in node_list:
         if n in seen: continue
         section = []
@@ -2434,6 +3552,9 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
             if (e.src is None) != (e.dst is None) and e.name and e.label and e.name != e.label}
     diagram, shift = _restore_full_names(diagram, full)
     cells = set([(x + shift, y) for x, y in cells])
+    if bare: # Units without streams go last, in empty space (or below)
+        text = '  '.join([n.text() for n in bare])
+        diagram, cells = _pack([diagram, text], [cells, set()]) if diagram else (text, cells)
     if title:
         diagram = title + '\n\n' + diagram
         rows = title.count('\n') + 2
