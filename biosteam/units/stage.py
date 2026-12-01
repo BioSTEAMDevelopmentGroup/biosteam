@@ -1594,6 +1594,7 @@ class PhasePartition(Unit):
     _N_outs = 2
     strict_infeasibility_check = False
     conversion_relaxation_factor = 0.5
+    dmol_relaxation_factor = 0 # Net change in molar flow rates of units (e.g., by reaction)
     S_relaxation_factor = 0
     B_relaxation_factor = 0
     K_relaxation_factor = 0

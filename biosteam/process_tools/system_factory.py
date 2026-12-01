@@ -205,6 +205,9 @@ class SystemFactory:
             self.fixed_outs_size = fixed_outs_size
             self.fthermo = fthermo
             self.__name__ = f.__name__
+            self.__qualname__ = f.__qualname__
+            self.__module__ = f.__module__ # For doctests and documentation of the function
+            self.__wrapped__ = f
             self.__doc__ = f.__doc__
             self.__signature__ = fsig.replace(
                 parameters=[*system_factory_parameters, *[fsig.parameters[i].replace(kind=3) for i in other_params]]

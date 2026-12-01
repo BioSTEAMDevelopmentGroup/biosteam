@@ -10,6 +10,7 @@
 import pytest
 import biosteam as bst
 import numpy as np
+import pandas as pd
 import os
 import shutil
 import tempfile
@@ -584,6 +585,75 @@ def test_save_report():
         with pytest.raises(ValueError):
             sys.save_report(file, allocation_method='mass')
 
+def test_ascii_diagram_without_label_edits():
+    bst.F.set_flowsheet('ascii_diagram_without_label_edits')
+    bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+    feed = bst.Stream('ethanol_water_feed', Water=100, Ethanol=50)
+    H1 = bst.HXutility('feed_preheater_101', feed, T=320)
+    P1 = bst.Pump('P101', H1-0, 'pressurized_product_stream', P=2e5)
+    sys = bst.System('sys', [H1, P1])
+    sys.simulate()
+    # Labels are shortened and underscores are shown as spaces by default
+    text = sys.diagram(format='ascii-txt', display=False)
+    assert '[feed_preheater_101]' not in text and '_' not in text
+    # Labels are the full IDs otherwise
+    text = sys.diagram(format='ascii-txt', display=False, edit_labels=False)
+    for i in ('ethanol_water_feed', '[feed_preheater_101]', '[P101]', 'pressurized_product_stream'):
+        assert i in text
+    for kind in ('cluster', 'surface', 'minimal', 'stage'):
+        text = sys.diagram(kind, format='ascii-txt', display=False, edit_labels=False)
+        assert 'ethanol_water_feed' in text
+
+def test_save_machine_readable_report():
+    bst.F.set_flowsheet('system_save_machine_readable_report')
+    bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+    feed = bst.Stream('feed', Water=100, Ethanol=50, price=0.1)
+    H1 = bst.HXutility('H1', feed, T=320)
+    P1 = bst.Pump('P1', H1-0, 'product', P=2e5)
+    P1.outs[0].price = 0.5
+    sys = bst.System('sys', [H1, P1], operating_hours=8000)
+    sys.simulate()
+
+    class MockTEA(bst.TEA):
+        def _DPI(self, installed_equipment_cost): return installed_equipment_cost
+        def _TDC(self, DPI): return DPI
+        def _FCI(self, TDC): return TDC
+        def _FOC(self, FCI): return 0.
+
+    MockTEA(sys,
+        startup_months=0, startup_FOCfrac=0, startup_VOCfrac=0,
+        startup_salesfrac=0, finance_interest=0, finance_years=0,
+        finance_fraction=0, IRR=0.15, duration=(2018, 2038),
+        depreciation='MACRS7', income_tax=0.35, lang_factor=None,
+        operating_days=330, construction_schedule=(0.4, 0.6), WC_over_FCI=0.05,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        folder = os.path.join(tmpdir, 'report')
+        sys.save_report(folder, machine_readable=True)
+        files = set(os.listdir(folder))
+        assert {
+            'index.md', 'flowsheet.txt', 'stream_table.csv',
+            'itemized_costs.csv', 'cash_flow.csv', 'water_mass_balance.csv',
+            'utilities_low_pressure_steam.csv', 'utilities_Electricity.csv',
+            'design_requirements_Heat_exchanger.csv', 'design_requirements_Pump.csv',
+        } <= files
+        with open(os.path.join(folder, 'index.md'), encoding='utf-8') as f:
+            index = f.read()
+        for file in files - {'index.md'}: assert f'`{file}`' in index
+        assert '| NPV |' in index
+        for name in ('heating_duty', 'electricity_consumption', 'yearly_heating_duty', 
+                     'yearly_electricity_consumption'):
+            assert f'| {name} |' in index
+        with open(os.path.join(folder, 'flowsheet.txt'), encoding='utf-8') as f:
+            flowsheet = f.read()
+        assert '[H1]' in flowsheet and '[P1]' in flowsheet
+        stream_table = pd.read_csv(os.path.join(folder, 'stream_table.csv'), index_col=0)
+        assert set(stream_table.columns) == {i.ID for i in sys.streams}
+        # Only selected sheets are saved; a flat header row is used for all tables
+        folder = os.path.join(tmpdir, 'stream_table_only')
+        sys.save_report(folder, sheets={'Stream table'}, machine_readable=True)
+        assert set(os.listdir(folder)) == {'index.md', 'stream_table.csv'}
+
 def test_agile_system():
     bst.F.set_flowsheet('agile_system')
     bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
@@ -889,6 +959,8 @@ if __name__ == '__main__':
     test_dynamic_kwargs_validation()
     test_process_impacts()
     test_save_report()
+    test_ascii_diagram_without_label_edits()
+    test_save_machine_readable_report()
     test_agile_system()
     if graphviz_available: test_phenomena_tracking_and_mock_convergence()
     test_network_methods()

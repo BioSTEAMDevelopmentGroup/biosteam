@@ -11,6 +11,7 @@ __all__ = []
 
 from . import table
 from . import plot
+from . import machine_readable
 
 from .table import *
 from .plot import *

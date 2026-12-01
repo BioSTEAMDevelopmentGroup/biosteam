@@ -1003,13 +1003,15 @@ class Unit:
         Ts = [i.T for i in outs]
         Q = self.Hnet
         self._run()
-        f = bst.PhasePartition.dmol_relaxation_factor
-        old = self._dmol
         new = sum(
             [i.mol for i in outs],
             -sum([i.mol for i in ins], 0)
         )
-        self._dmol = dmol = f * old + (1 - f) * new
+        if hasattr(self, '_dmol'):
+            f = bst.PhasePartition.dmol_relaxation_factor
+            self._dmol = dmol = f * self._dmol + (1 - f) * new
+        else: # First iteration
+            self._dmol = dmol = new
         self._dmol[np.abs(dmol) < 1e-9] = 0.
         self._duty = self.Hnet
         Ts_new = [i.T for i in outs]
@@ -1073,9 +1075,10 @@ class Unit:
         predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
         try:
             dmol = self._dmol
-            rhs = predetermined_flow + dmol
-        except:
+        except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
+        else:
+            rhs = predetermined_flow + dmol
         mol_total = sum([i.mol for i in outs])
         for s in outs:
             split = s.mol / mol_total
@@ -1121,12 +1124,13 @@ class Unit:
         if self._link_streams: return []
         fresh_inlets, process_inlets, equations = self._begin_bulk_equations()
         outs = self.flat_outs
-        predetermined_flow = [i.F_mol for i in fresh_inlets]
+        predetermined_flow = sum([i.F_mol for i in fresh_inlets])
         try:
             dF_mol = self._dmol.sum()
-            rhs = predetermined_flow + dF_mol
-        except:
+        except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
+        else:
+            rhs = predetermined_flow + dF_mol
         F_mol_total = sum([i.F_mol for i in outs])
         for i, s in enumerate(outs):
             split = s.F_mol / F_mol_total
@@ -3323,6 +3327,51 @@ class Unit:
             series = pd.Series(vals, pd.MultiIndex.from_tuples(keys))
             series.name = self.ID
             return series
+
+    def save_report(self, file: Optional[str]=None, machine_readable: Optional[bool|str]=False, **kwargs):
+        """
+        Save a report of the unit operation as an xlsx file or, if
+        `machine_readable` is given, as a folder of text files (e.g., for AI
+        agents and version control). See :meth:`System.save_report` for
+        details and additional keyword arguments.
+
+        Parameters
+        ----------
+        file :
+            File name to save report. Defaults to
+            f'{type(unit).__name__}-{unit.ID}_results' (with an .xlsx
+            extension unless `machine_readable` is given).
+        machine_readable :
+            Whether to save the report as a folder of text files. If a
+            string, it is the path of the folder.
+
+        """
+        if isinstance(machine_readable, str):
+            file = machine_readable
+            machine_readable = True
+        if file is None:
+            file = f'{type(self).__name__}-{self.ID}_results'
+            if not machine_readable: file += '.xlsx'
+        # Yearly values are only reported with the operating hours of the
+        # unit's system (if any)
+        system = self._system
+        operating_hours = None if system is None else system.operating_hours
+        # The temporary system replaces the unit's (and stages') system,
+        # which is restored after saving the report
+        units = [self, *getattr(self, 'stages', ())]
+        old = [(i, i._system, getattr(i, '_recycle_system', None)) for i in units]
+        try:
+            system = bst.System( # Not registered
+                f'.{type(self).__name__}-{self.ID}', [self],
+                operating_hours=operating_hours,
+            )
+            return system.save_report(
+                file, machine_readable=machine_readable, **kwargs
+            )
+        finally:
+            for i, system, recycle_system in old:
+                i._system = system
+                i._recycle_system = recycle_system
 
     def get_available_chemicals(self):
         streams = [i for i in (self._ins + self._outs) if i]

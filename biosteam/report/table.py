@@ -1049,6 +1049,6 @@ def mass_balance_table(system, ID):
         round(feed - recycled - lost - reacted, 1)
     )
     return pd.DataFrame(
-        values, pd.MultiIndex.from_tuples(index)
+        values, pd.MultiIndex.from_tuples(index), columns=[f'{ID} (kg/hr)'],
     )
     

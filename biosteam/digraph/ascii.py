@@ -67,6 +67,7 @@ __all__ = (
     'ascii_plot',
     'ascii_shapes',
     'ascii_color',
+    'ASCIIText',
 )
 
 # %% Layout engine (independent of biosteam objects)
@@ -2284,8 +2285,10 @@ def _stream_labels(IDs, length=8):
     """
     Return a dictionary of labels for feeds and products by stream ID: the
     first letters (8 by default) followed by any digits. Repeated labels are
-    distinguished with numbers.
+    distinguished with numbers. If `length` is None, labels are the IDs
+    (without any changes).
     """
+    if length is None: return {ID: ID for ID in IDs if ID}
     short = {}
     for ID in IDs:
         if not ID or ID in short: continue
@@ -2331,8 +2334,10 @@ def ascii_flowsheet(nodes, edges, title=None, stream_label_length=10, unit_label
         Title placed above the diagram.
     stream_label_length : int, optional
         Maximum number of letters in feed and product labels. Defaults to 10.
+        If None, labels are the full names (without any changes).
     unit_label_length : int, optional
-        Maximum number of letters in unit labels. Defaults to 10.
+        Maximum number of letters in unit labels. Defaults to 10. If None,
+        labels are the full names (without any changes).
     recycles : Iterable[Stream], optional
         Recycle streams to keep track of (streams, or names, of edges).
         If given (not None), it will also return the cells (column, row) of
@@ -2556,6 +2561,22 @@ def _pack(diagrams, tags):
             ])
         placed.update([(x + j, y + i) for j, i in block_tags])
     return '\n'.join([i.rstrip() for i in _lines(canvas)]), placed
+
+
+class ASCIIText(str):
+    """
+    ASCII flowsheet (a string) represented as the flowsheet itself, so that
+    it is displayed as text (not as an escaped string) in consoles and
+    notebooks.
+
+    """
+    __slots__ = ()
+
+    def __repr__(self):
+        return str(self)
+
+    def _repr_pretty_(self, p, cycle):
+        p.text(str(self))
 
 
 # %% Plots of ASCII flowsheets (matplotlib is only imported when needed)

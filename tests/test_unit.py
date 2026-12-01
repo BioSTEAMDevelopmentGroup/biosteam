@@ -440,6 +440,58 @@ def test_disconnect():
     S.outs[0].disconnect_source()
     assert len(S.outs) == 2 and isinstance(S.outs[0], bst.MissingStream) and isinstance(S.outs[1], bst.Stream)
     
+def test_unit_save_report():
+    import os, tempfile
+    import pandas as pd
+    bst.F.set_flowsheet('unit_save_report')
+    bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+    feed = bst.Stream('feed', Water=100, Ethanol=50)
+    H1 = bst.HXutility('H1', feed, T=320)
+    H1.simulate()
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            os.chdir(tmpdir)
+            # True saves in the current directory by unit type and ID
+            H1.save_report(machine_readable=True)
+            folder = os.path.join(tmpdir, 'HXutility-H1_results')
+            assert set(os.listdir(folder)) == {
+                'index.md', 'flowsheet.txt', 'stream_table.csv', 'water_mass_balance.csv',
+                'utilities_low_pressure_steam.csv', 'design_requirements_Heat_exchanger.csv',
+            }
+        finally:
+            os.chdir(cwd)
+        with open(os.path.join(folder, 'flowsheet.txt'), encoding='utf-8') as f:
+            assert '[H1]' in f.read()
+        with open(os.path.join(folder, 'index.md'), encoding='utf-8') as f:
+            index = f.read()
+        assert index.startswith('# HXutility-H1 report')
+        # Hourly values only (no system with operating hours)
+        assert '| heating_duty |' in index and '| electricity_consumption |' in index
+        assert 'yearly' not in index and '| operating_hours |' not in index
+        stream_table = pd.read_csv(os.path.join(folder, 'stream_table.csv'), index_col=0)
+        assert set(stream_table.columns) == {i.ID for i in H1.ins + H1.outs}
+        # A string is the folder path
+        folder = os.path.join(tmpdir, 'heater')
+        H1.save_report(machine_readable=folder, sheets={'Stream table'})
+        assert set(os.listdir(folder)) == {'index.md', 'stream_table.csv'}
+        # Yearly values use the operating hours of the unit's system, 
+        # which is kept after saving the report
+        sys = bst.System('sys', [H1], operating_hours=8000)
+        sys.simulate()
+        recycle_system = H1._recycle_system
+        folder = os.path.join(tmpdir, 'heater_in_system')
+        H1.save_report(machine_readable=folder)
+        assert H1.system is sys and H1._recycle_system is recycle_system
+        with open(os.path.join(folder, 'index.md'), encoding='utf-8') as f:
+            index = f.read()
+        assert '| operating_hours | 8000 | hr/yr |' in index
+        assert '| yearly_heating_duty |' in index
+        # An xlsx file is saved otherwise
+        file = os.path.join(tmpdir, 'heater.xlsx')
+        H1.save_report(file, sheets={'Stream table', 'Design requirements'})
+        assert os.path.exists(file)
+        
 if __name__ == '__main__':
     test_disconnect()
     test_auxiliary_unit_owners()
@@ -452,3 +504,4 @@ if __name__ == '__main__':
     test_cost_decorator()
     test_equipment_lifetimes()
     test_skipping_unit_simulation_with_empty_inlet_streams()
+    test_unit_save_report()

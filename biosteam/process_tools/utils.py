@@ -494,14 +494,20 @@ def default_utilities():
 def default_CEPCI():
     bst.CE = 567.5
 
-def default(utilities=True, CEPCI=True, flowsheet=False):
+def default(utilities=True, CEPCI=True, flowsheet=False, thermo=True):
     """
-    Reset utilities, flowsheets, and chemical plant cost index (CEPCI) back to 
-    BioSTEAM's defaults (if requested).
-    
+    Reset utilities, flowsheets, chemical plant cost index (CEPCI), and the
+    default thermodynamic property package back to BioSTEAM's defaults
+    (if requested). With no default thermodynamic property package, one
+    must be set (e.g., with `settings.set_thermo` or by a system
+    factory's `fthermo`) before creating streams.
+
     """
     if utilities: default_utilities()
     if CEPCI: default_CEPCI()
+    if thermo:
+        settings = bst.settings
+        if hasattr(settings, '_thermo'): del settings._thermo
     for i in (bst.Stream, bst.Unit, bst.System): i.ticket_numbers.clear()
     if flowsheet: 
         for i in bst.main_flowsheet.flowsheet: i.clear(False)

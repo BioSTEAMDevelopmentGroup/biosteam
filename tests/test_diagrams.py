@@ -117,19 +117,27 @@ def test_ascii_flowsheet_interface():
             "       |\n"
             " recycle"
         )
-        # Display (with the same colors as plots) and save as text ('ascii' or 'ascii-txt')
+        # Text ('ascii' or 'ascii-txt') is returned without colors by default
+        # (also when given as the kind) and with the same colors as plots if
+        # `ascii_color` is True
         import re
         for format in ('ascii', 'ascii-txt'):
+            text = sys.diagram(format=format)
+            assert text == expected
+            assert repr(text) == expected # Shown as the flowsheet in consoles
+            assert sys.diagram(format) == expected
+            assert sys.diagram(format=format, display=False) == expected
             output = io.StringIO()
             with redirect_stdout(output): sys.diagram(format=format)
-            printed = output.getvalue()
+            assert output.getvalue() == '' # Nothing is printed
+            colored = sys.diagram(format, ascii_color=True)
             # Brackets are shown as spaces with no periphery color (in dark mode)
-            plain = re.sub(r'\x1b\[[0-9;]*m', '', printed)
+            plain = re.sub(r'\x1b\[[0-9;]*m', '', colored)
             plain = '\n'.join([i.rstrip() for i in plain.split('\n')]) # Rows are padded with background
-            assert plain == expected.replace('[', ' ').replace(']', ' ') + '\n'
-            assert '\x1b[48;2;0;0;0m' not in printed # The background is left to the terminal
-            assert '\x1b[38;2;241;119;127m-------' in printed # The recycle is red
-            assert sys.diagram(format=format, display=False) == expected
+            assert plain == expected.replace('[', ' ').replace(']', ' ')
+            assert '\x1b[48;2;0;0;0m' not in colored # The background is left to the terminal
+            assert '\x1b[38;2;241;119;127m-------' in colored # The recycle is red
+        assert '\x1b[' in M1.diagram(format='ascii', ascii_color=True)
         with tempfile.TemporaryDirectory() as folder:
             file = os.path.join(folder, 'flowsheet.txt')
             sys.diagram(format='ascii', file=file)

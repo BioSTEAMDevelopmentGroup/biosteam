@@ -55,7 +55,8 @@ import openpyxl
 import thermosteam as tmo
 from itertools import product
 from biosteam.digraph.ascii import (
-    ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color
+    ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color,
+    ASCIIText,
 )
 if TYPE_CHECKING: 
     from ._tea import TEA
@@ -2272,46 +2273,45 @@ class System:
         with self.stage_configuration(aggregated=False) as conf:
             return digraph_from_units(conf.stages, conf.streams, **graph_attrs)
 
-    def _ascii_diagram(self, kind, file, format, display, facilities):
-        # 'ascii' or 'ascii-txt': text (printed or saved as txt); 'ascii-plt':
-        # matplotlib plot (shown or saved as png); 'ascii-png' or 'ascii-svg':
-        # matplotlib plot (shown or saved as png or svg)
+    def _ascii_diagram(self, kind, file, format, display, facilities, color=False, edit_labels=True):
+        # 'ascii' or 'ascii-txt': text (returned or saved as txt; with ANSI
+        # colors if `color` is True); 'ascii-plt': matplotlib plot (shown or
+        # saved as png); 'ascii-png' or 'ascii-svg': matplotlib plot (shown or
+        # saved as png or svg)
         output = format[len('ascii-'):] if format.startswith('ascii-') else 'txt'
         if output not in ('txt', 'plt', 'png', 'svg'):
             raise ValueError("ASCII diagram format must be one of the following: "
                              "'ascii', 'ascii-txt', 'ascii-plt', 'ascii-png', or 'ascii-svg'")
         recycles = None # Cells of recycle lines (only for kinds that track recycles)
+        # Full IDs (without any changes) are used as labels if `edit_labels` is False
+        lengths = {} if edit_labels else dict(unit_label_length=None, stream_label_length=None)
         if kind == 0 or kind == 'cluster':
             units = self.unit_path
-            text = ascii_from_units(units, self.streams)
+            text = ascii_from_units(units, self.streams, **lengths)
         elif kind == 1 or kind == 'thorough':
             units = self.unit_path
             text, recycles = ascii_from_units(
-                units, self.streams, recycles=self.get_all_recycles(),
+                units, self.streams, recycles=self.get_all_recycles(), **lengths,
             )
         elif kind == 2 or kind == 'surface':
             path = self._path
             if facilities: path = [*path, *self._facilities]
-            text = ascii_surface(path)
+            text = ascii_surface(path, **lengths)
         elif kind == 3 or kind == 'minimal':
             units = self.units
             if not facilities: units = [i for i in units if not isinstance(i, bst.Facility)]
-            text = ascii_minimal(self.ID, units, self.streams)
+            text = ascii_minimal(self.ID, units, self.streams, **lengths)
         elif kind == 4 or kind == 'stage':
             with self.stage_configuration(aggregated=False) as conf:
-                text = ascii_from_units(conf.stages, conf.streams)
+                text = ascii_from_units(conf.stages, conf.streams, **lengths)
         else:
             raise ValueError("kind must be one of the following: "
                              "0 or 'cluster', 1 or 'thorough', 2 or 'surface', "
                              "3 or 'minimal', 4 or 'stage'")
         if file and '.' not in os.path.basename(file):
             file += '.' + ('png' if output == 'plt' else output)
-        if output == 'txt' and (file or not display):
-            text = text.replace('_', ' ') # Underscores are shown as spaces
-            if file:
-                with open(file, 'w', encoding='utf-8') as f: f.write(text + '\n')
-            else:
-                return text
+        if output == 'txt' and not color: # Plain text
+            if edit_labels: text = text.replace('_', ' ') # Underscores are shown as spaces
         else:
             from matplotlib.colors import to_rgb, to_rgba, is_color_like
             # Same colors as in graphviz diagrams (from preferences; recycle
@@ -2339,9 +2339,14 @@ class System:
                           unit_color=mixed(preferences.unit_color),
                           recycles=recycles)
             periphery = preferred('unit_periphery_color')
-            if output == 'txt': # Printed with colors (underscores are shown as spaces)
-                print(ascii_color(text, bracket_color=periphery, background=background, **colors))
-                return
+            if output == 'txt': # ANSI colors (underscores are shown as spaces)
+                text = ascii_color(text, bracket_color=periphery, background=background, **colors)
+        if output == 'txt':
+            if file:
+                with open(file, 'w', encoding='utf-8') as f: f.write(text + '\n')
+            else:
+                return ASCIIText(text)
+        else:
             import matplotlib.pyplot as plt
             # Units are drawn as boxes (in place of brackets)
             fig = ascii_plot(text, background=background, unit_periphery_color=periphery, **colors)
@@ -2359,6 +2364,8 @@ class System:
                 label: Optional[bool]=None, 
                 auxiliaries: Optional[bool]=None, 
                 facilities: Optional[bool]=True,
+                ascii_color: Optional[bool]=False,
+                edit_labels: Optional[bool]=True,
                 **graph_attrs):
         """
         Display a `Graphviz <https://pypi.org/project/graphviz/>`__ diagram of
@@ -2378,10 +2385,9 @@ class System:
             File format (e.g. "png", "svg"). Defaults to 'png'. ASCII
             flowsheets (laid out as text, without graphviz) are given by:
 
-            * 'ascii' or 'ascii-txt': Text (printed with the same colors as
-              plots, saved as txt, or returned as a string if `display` is
-              False). Underscores in labels are shown as spaces (also in
-              plots).
+            * 'ascii' or 'ascii-txt': Text (returned as a string or saved as
+              txt), without colors unless `ascii_color` is True. Underscores
+              in labels are shown as spaces (also in plots).
             * 'ascii-plt': Matplotlib plot of the text, with lines drawn from
               unit to unit (shown, saved as png, or returned as a figure if
               `display` is False). Colors are those of graphviz diagrams
@@ -2389,6 +2395,8 @@ class System:
             * 'ascii-png' or 'ascii-svg': Same as 'ascii-plt', but saved
               as png or svg.
 
+            ASCII formats may also be given as `kind` (e.g.,
+            ``diagram('ascii-txt')``).
         display :
             Whether to display diagram in console or to return the graphviz
             object.
@@ -2401,13 +2409,29 @@ class System:
             Whether to label the ID of streams with sources and sinks.
         auxiliaries:
             Whether to include auxiliary units.
-        
+        facilities:
+            Whether to include facilities.
+        ascii_color:
+            Whether to add colors (ANSI escape codes, with the same colors as
+            plots) to ASCII text flowsheets ('ascii' or 'ascii-txt' format).
+            Defaults to False.
+        edit_labels:
+            Whether to edit unit and stream IDs for labels in ASCII
+            flowsheets (shortened to the first letters followed by any
+            digits; underscores are shown as spaces in text). If False,
+            labels are the full IDs (without any changes). Defaults to True.
+
         """
         self._load_configuration()
+        def is_ascii(format):
+            return isinstance(format, str) and (format == 'ascii' or format.startswith('ascii-'))
+        if format is None and is_ascii(kind): # e.g., diagram('ascii-txt')
+            format = kind
+            kind = None
         if kind is None: kind = 1
         ascii_format = format or bst.preferences.graphviz_format
-        if isinstance(ascii_format, str) and (ascii_format == 'ascii' or ascii_format.startswith('ascii-')):
-            return self._ascii_diagram(kind, file, ascii_format, display, facilities)
+        if is_ascii(ascii_format):
+            return self._ascii_diagram(kind, file, ascii_format, display, facilities, ascii_color, edit_labels)
         if auxiliaries is not None: graph_attrs['auxiliaries'] = auxiliaries 
         preferences = bst.preferences
         with preferences.temporary():
@@ -4601,25 +4625,28 @@ class System:
 
     # Report summary
     def save_report(
-            self, 
-            file: Optional[str]='report.xlsx', 
-            dpi: Optional[str]='900', 
+            self,
+            file: Optional[str]=None,
+            dpi: Optional[str]='900',
             sheets: Optional[Iterable[str]]=None,
             stage: Optional[bool]=False,
             allocation_method: Optional[str]=None,
-            products: Optional[Iterable[Stream|str]]=None, 
+            products: Optional[Iterable[Stream|str]]=None,
             described_units: Optional[Iterable[Stream]]=None,
             main_product: Optional[Stream]=None,
+            machine_readable: Optional[bool]=False,
             **stream_properties
-        ): 
+        ):
         """
-        Save a system report as an xlsx file.
-        
+        Save a system report as an xlsx file or, if `machine_readable` is True,
+        as a folder of text files (e.g., for AI agents and version control).
+
         Parameters
         ----------
-        file : 
-            File name to save report.
-        dpi : 
+        file :
+            File name to save report. Defaults to 'report.xlsx' (or 'report'
+            if `machine_readable` is True).
+        dpi :
             Resolution of the flowsheet. Defaults to '300'.
         sheets :
             Names of spreadsheets to save. Valid inputs include the following:
@@ -4644,15 +4671,38 @@ class System:
         main_product :
             Main product is excluded from variable operating costs. Defaults
             to first product.
+        machine_readable :
+            Whether to save the report as a folder (at the path given by
+            `file`) of text files instead of an xlsx file. The folder holds
+            an index.md file (summary and description of all files), a
+            flowsheet.txt file (ASCII diagram), and a CSV file for each
+            table. Defaults to False.
         **stream_properties : str
             Additional stream properties and units as key-value pairs (e.g. T='degC', flow='gpm', H='kW', etc..)
-            
+
+        Examples
+        --------
+        Save a report that AI agents can read:
+
+        >>> import biosteam as bst
+        >>> import os, tempfile
+        >>> bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+        >>> feed = bst.Stream('feed', Water=100, Ethanol=50)
+        >>> H1 = bst.HXutility('H1', feed, T=320)
+        >>> sys = bst.System('sys', [H1])
+        >>> sys.simulate()
+        >>> with tempfile.TemporaryDirectory() as tmpdir:
+        ...     folder = os.path.join(tmpdir, 'report')
+        ...     sys.save_report(folder, machine_readable=True)
+        ...     print(sorted(os.listdir(folder)))
+        ['design_requirements_Heat_exchanger.csv', 'flowsheet.txt', 'index.md', 'stream_table.csv', 'utilities_low_pressure_steam.csv', 'water_mass_balance.csv']
+
         """
+        if file is None: file = 'report' if machine_readable else 'report.xlsx'
         tea = self.TEA
         if sheets is None:
             sheets = {
                 'Flowsheet',
-                'Itemized costs',
                 'Stream table',
                 'Utilities',
                 'Design requirements',
@@ -4661,6 +4711,7 @@ class System:
             }
             if tea is not None:
                 sheets.update([
+                    'Itemized costs',
                     'CAPEX',
                     'OPEX',
                 ])
@@ -4678,9 +4729,55 @@ class System:
         else:
             main_product = None
             stream_products = ()
+        tables = self._report_tables(
+            sheets, stage, allocation_method, products, stream_products,
+            described_units, main_product, stream_properties,
+        )
+        if machine_readable:
+            tea = self.TEA
+            heat_utilities = self.heat_utilities
+            power_utility = self.power_utility
+            summary = [
+                ('purchase_cost', lambda: self.purchase_cost, 'USD'),
+                ('installed_equipment_cost', lambda: self.installed_equipment_cost, 'USD'),
+                ('heating_duty', lambda: sum([i.duty for i in heat_utilities if i.flow * i.duty > 0]), 'kJ/hr'),
+                ('cooling_duty', lambda: -sum([i.duty for i in heat_utilities if i.flow * i.duty < 0]), 'kJ/hr'),
+                ('electricity_consumption', lambda: power_utility.consumption, 'kW'),
+                ('electricity_production', lambda: power_utility.production, 'kW'),
+            ]
+            if self.operating_hours: # Yearly values
+                summary.extend([
+                    ('operating_hours', lambda: self.operating_hours, 'hr/yr'),
+                    ('sales', lambda: self.sales, 'USD/yr'),
+                    ('material_cost', lambda: self.material_cost, 'USD/yr'),
+                    ('utility_cost', lambda: self.utility_cost, 'USD/yr'),
+                    ('yearly_heating_duty', self.get_heating_duty, 'kJ/yr'),
+                    ('yearly_cooling_duty', self.get_cooling_duty, 'kJ/yr'),
+                    ('yearly_electricity_consumption', self.get_electricity_consumption, 'kWh/yr'),
+                    ('yearly_electricity_production', self.get_electricity_production, 'kWh/yr'),
+                ])
+            if tea is not None:
+                summary.extend([
+                    ('TCI', lambda: tea.TCI, 'USD'),
+                    ('VOC', lambda: tea.VOC, 'USD/yr'),
+                    ('FOC', lambda: tea.FOC, 'USD/yr'),
+                    ('NPV', lambda: tea.NPV, 'USD'),
+                    ('IRR', lambda: tea.IRR, '-'),
+                ])
+            if 'Flowsheet' in sheets:
+                kind = 'stage' if stage else 'thorough'
+                diagram = lambda file: self.diagram(kind, file=file, format='ascii-txt', display=False, edit_labels=False)
+            else:
+                diagram = None
+            return report.machine_readable.save_machine_readable_report(
+                file, f'{self.ID} report',
+                f'Report of system `{self.ID}` saved by BioSTEAM {bst.__version__}. '
+                'Tables are saved as CSV files with units of measure given in row '
+                'or column labels. Use the stream table (source and sink of each '
+                'stream) for exact connectivity between units.',
+                tables, summary, diagram,
+            )
         writer = pd.ExcelWriter(file)
-        units = sorted(self.units, key=lambda x: x.line)
-        cost_units = [i for i in units if i._design or i._cost]
         diagram_completed = False
         if 'Flowsheet' in sheets:
             try:
@@ -4712,64 +4809,60 @@ class System:
                              "your current version of openpyxl and xlsx writer", RuntimeWarning)
                     worksheet.insert_image('A1', 'flowsheet.png')
                 diagram_completed = True
-        
+        for sheet, sheet_tables in tables:
+            if sheet in ('Itemized costs', 'Cash flow'):
+                table, = sheet_tables
+                table.to_excel(writer, sheet_name=sheet)
+            else:
+                report.tables_to_excel(sheet_tables, writer, sheet)
+        writer.close()
+        if diagram_completed: os.remove("flowsheet.png")
+
+    def _report_tables(self, sheets, stage, allocation_method, products,
+                       stream_products, described_units, main_product,
+                       stream_properties):
+        # Return (sheet name, tables) pairs in the order they are reported
+        tea = self.TEA
+        units = sorted(self.units, key=lambda x: x.line)
+        cost_units = [i for i in units if i._design or i._cost]
+        tables = []
         if 'Itemized costs' in sheets:
-            tea = self.TEA
             if tea:
-                tea = self.TEA
-                cost = report.cost_table(tea)
-                cost.to_excel(writer, sheet_name='Itemized costs')
-                tea.get_cashflow_table().to_excel(writer, sheet_name='Cash flow')
+                tables.append(('Itemized costs', [report.cost_table(tea)]))
+                tables.append(('Cash flow', [tea.get_cashflow_table()]))
             else:
                 warn(f'Cannot find TEA object in {repr(self)}. Ignoring TEA sheets.',
-                     RuntimeWarning, stacklevel=2)
-        
+                     RuntimeWarning, stacklevel=3)
+
         if 'Stream table' in sheets:
             if stage:
                 with self.stage_configuration() as conf:
                     stream_tables = report.stream_tables(conf.streams, **stream_properties)
             else:
                 stream_tables = report.stream_tables(self.streams, **stream_properties)
-            report.tables_to_excel(stream_tables, writer, 'Stream table')
-        
+            tables.append(('Stream table', stream_tables))
+
         if 'Utilities' in sheets:
-            # Heat utility tables
-            heat_utilities = report.heat_utility_tables(cost_units)
-            n_row = report.tables_to_excel(heat_utilities, writer, 'Utilities')
-        
-            # Power utility table
-            power_utility = report.power_utility_table(cost_units)
-            n_row = report.tables_to_excel([power_utility], writer, 'Utilities', n_row=n_row)
-            
-            # Fees table
-            other_utilities = report.other_utilities_table(cost_units)
-            n_row = report.tables_to_excel(other_utilities, writer, 'Utilities', n_row=n_row)
-        
+            tables.append(('Utilities', [
+                *report.heat_utility_tables(cost_units),
+                report.power_utility_table(cost_units),
+                *report.other_utilities_table(cost_units),
+            ]))
+
         if 'Design requirements' in sheets:
-            # General desing requirements
-            results = report.unit_result_tables(cost_units)
-            report.tables_to_excel(results, writer, 'Design requirements')
-        
+            tables.append(('Design requirements', report.unit_result_tables(cost_units)))
+
         if 'Reactions' in sheets:
-            # Reaction tables
-            reactions = report.unit_reaction_tables(units)
-            report.tables_to_excel(reactions, writer, 'Reactions')
-        
+            tables.append(('Reactions', report.unit_reaction_tables(units)))
+
         if 'Water mass balance' in sheets:
-            water_mass_balance = report.water_mass_balance_table(self)
-            report.tables_to_excel(
-                [water_mass_balance], writer,
-                'Water mass balance'
-            )
-        
+            tables.append(('Water mass balance', [report.water_mass_balance_table(self)]))
+
         if 'CAPEX' in sheets:
             CAPEX = tea.CAPEX_table()
             if not (CAPEX is NotImplemented):
-                report.tables_to_excel(
-                    [CAPEX], writer, 
-                    'CAPEX'
-                )
-        
+                tables.append(('CAPEX', [CAPEX]))
+
         if 'OPEX' in sheets:
             VOC = tea.VOC_table(products=main_product or ())
             FOC = tea.FOC_table()
@@ -4777,51 +4870,37 @@ class System:
                 OPEX = [VOC]
             else:
                 OPEX = [VOC, FOC]
-            report.tables_to_excel(
-                OPEX, writer, 
-                'OPEX'
-            )
-        
+            tables.append(('OPEX', OPEX))
+
         if 'LCA Inventory' in sheets:
             inventory = [report.lca_inventory_table([self], items=stream_products)]
             if allocation_method == 'displacement':
-                inventory.append( 
+                inventory.append(
                     bst.report.lca_displacement_allocation_table([self], items=stream_products)
                 )
-            report.tables_to_excel(
-                inventory, writer, 
-                'LCA Inventory'
-            )
-        
+            tables.append(('LCA Inventory', inventory))
+
         if 'Allocation factors' in sheets:
             if allocation_method =='displacement':
                 allocation_factors = [
                     report.lca_displacement_allocation_factor_table(
-                        [self], [main_product], key, 
+                        [self], [main_product], key,
                     ) for key in bst.settings.impact_indicators
                 ]
             else:
                 allocation_factors = [report.lca_property_allocation_factor_table(
                     [self], property=allocation_method, products=stream_products,
                 )]
-            report.tables_to_excel(
-                allocation_factors, writer, 
-                'Allocation factors'
-            )
-        
+            tables.append(('Allocation factors', allocation_factors))
+
         if 'Environmental impacts' in sheets:
             if described_units is None:
                 described_units = [('kWh' if i == 'electricity' else 'kg') for i in products]
             impacts = report.environmental_impacts_table(
                 self, products, described_units, allocation_method
             )
-            report.tables_to_excel(
-                [impacts], writer, 
-                'Environmental impacts'
-            )
-        
-        writer.close()
-        if diagram_completed: os.remove("flowsheet.png")
+            tables.append(('Environmental impacts', [impacts]))
+        return tables
 
     # Debugging
     def _turn_on(self, mode):

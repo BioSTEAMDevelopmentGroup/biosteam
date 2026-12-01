@@ -18,9 +18,11 @@ __all__ = ('design',)
 def _design(self):
     D = self.design_results
     U = self._units
-    for i, j, k in self._design_basis_: 
-        if k:
-            D[i] = j(self, U[i]) * self.system.operating_hours / 8760.
+    system = self.system
+    operating_hours = None if system is None else system.operating_hours
+    for i, j, k in self._design_basis_:
+        if k and operating_hours is not None: # Otherwise, assume year-round operation
+            D[i] = j(self, U[i]) * operating_hours / 8760.
         else:
             D[i] = j(self, U[i])
 
