@@ -287,7 +287,9 @@ class JacobianData:
     split_top: float
     split_bot: float
     variable: str
-    value: float
+    dSpecdFtop: float64[:] # Derivatives of the specification residual (if not 'Q')
+    dSpecdFbot: float64[:]
+    dSpecdT: float
 
 @jitdata
 class InterstageData:
@@ -379,13 +381,10 @@ class JacobianConstructor:
             B[eq.H, var.Ftop] = center.dHdFtop
             B[eq.H, var.Fbot] = center.dHdFbot
             B[eq.H, var.T] = center.dHdTtop + center.dHdTbot
-        elif variable == 'T':
-            B[eq.H, var.T] = 1
-        elif variable in 'B':
-            B[eq.H, var.Ftop] = 1
-            B[eq.H, var.Fbot] = -center.value
         else:
-            raise ValueError("invalid specification variable '" + variable + "'")
+            B[eq.H, var.Ftop] = center.dSpecdFtop
+            B[eq.H, var.Fbot] = center.dSpecdFbot
+            B[eq.H, var.T] = center.dSpecdT
         np.fill_diagonal(B[eq.M, var.Ftop], 1)
         np.fill_diagonal(B[eq.M, var.Fbot], 1)
         B[eq.E] = center.dEdx
@@ -426,8 +425,8 @@ def jacobian_blocks(jacobian_data, N_stages, N_chemicals, N_variables):
     for i in range(1, N_stages-1):
         upper = center
         center = lower
-        lower = jacobian_data[i]
-        JC.fill_A(A_blocks[i], upper, center)
+        lower = jacobian_data[i + 1]
+        JC.fill_A(A_blocks[i - 1], upper, center)
         JC.fill_B(B_blocks[i], center)
         JC.fill_C(C_blocks[i], center, lower)
     upper = center
@@ -1054,6 +1053,25 @@ class StageEquilibrium(Unit):
             Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
         htop /= H_magnitude
         hbot /= H_magnitude
+        # Derivatives of the specification residual (see `_energy_balance_residual`)
+        variable = self.specified_variable
+        dSpecdFtop = np.zeros(N_chemicals)
+        dSpecdFbot = np.zeros(N_chemicals)
+        dSpecdT = 0.
+        if variable == 'T':
+            dSpecdT = -1.
+        elif variable == 'B':
+            dSpecdFtop[:] = 1.
+            dSpecdFbot[:] = -self.B
+        elif variable == 'W':
+            MW = np.array([i.MW for i in chemicals])
+            dSpecdFtop[:] = MW
+            dSpecdFbot[:] = -self.W * MW
+        elif variable == 'F':
+            if self.wt:
+                dSpecdFbot[:] = -np.array([i.MW for i in chemicals])
+            else:
+                dSpecdFbot[:] = -1.
         JD = JacobianData(
             dEdx=dEdx,
             dHdFtop=htop,
@@ -1062,8 +1080,10 @@ class StageEquilibrium(Unit):
             dHdTbot=Cbot + bC_model(phase_bot, bmol, T, P),
             split_top=self.top_split,
             split_bot=self.bottom_split,
-            variable=self.specified_variable,
-            value=getattr(self, self.specified_variable),
+            variable=variable,
+            dSpecdFtop=dSpecdFtop,
+            dSpecdFbot=dSpecdFbot,
+            dSpecdT=dSpecdT,
         )
         return JD
     
@@ -2568,6 +2588,7 @@ class MultiStageEquilibrium(Unit):
         MW = self._eq_thermo.chemicals.MW
         residuals[0, H_index] = stage._energy_balance_residual(None, center, lower, MW)
         residuals[0, M_slice] = stage._material_balance_residuals(None, center, lower)
+        residuals[0, E_slice] = stage._equilibrium_residuals(center)
         i = 1
         stage = stages[i]
         for i in range(2, N_stages): 
@@ -3027,7 +3048,7 @@ class MultiStageEquilibrium(Unit):
                 method='trf',
                 max_nfev=self.maxiter,
                 xtol=self.tolerance,
-                loss='cauchy',
+                loss='linear',
                 x_scale='jac',
                 tr_solver='lsmr',
                 jac_sparsity=MESH.create_block_tridiagonal_matrix(*self._jacobian(x)),

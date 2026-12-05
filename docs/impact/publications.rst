@@ -36,7 +36,15 @@ Social, economic, and policy studies
 Waste valorization
 ------------------
 
-8. `From wastewater to value: Techno-Economic and life-cycle assessment of a continuous microalgae biorefinery for high-value metabolites and bioenergy. Biomass and Energy 2026 <https://doi.org/10.1016/j.biombioe.2026.109818>`__
+8. `Recycling of polycarbonate from optical lens manufacturing waste via solvent-targeted recovery and precipitation: A process feasibility and sustainability assessment. Waste Management 2027 <https://doi.org/10.1016/j.wasman.2026.115919>`__
+
+#. `Techno-economic and life cycle assessment of carbon nanotube & hydrogen production integrated with a lignocellulosic ethanol biorefinery wastewater treatment. Bioresource Technology Reports 2026 <https://doi.org/10.1016/j.biteb.2026.103089>`__
+
+#. `Techno-economic and life cycle assessment of a volatile fatty acid-to-sustainable aviation fuel production pathway from mixed wet organic wastes using an anaerobic membrane bioreactor. Green Chem. 2026 <https://doi.org/10.1039/D6GC05193F>`__
+
+#. `Municipal solid waste gasification with alcohol-to-jet upgrading produces low-carbon aviation fuel at fossil-competitive costs. Frontiers in Fuels 2026 <https://doi.org/10.3389/ffuel.2026.1871799>`__
+
+#. `From wastewater to value: Techno-Economic and life-cycle assessment of a continuous microalgae biorefinery for high-value metabolites and bioenergy. Biomass and Energy 2026 <https://doi.org/10.1016/j.biombioe.2026.109818>`__
 
 #. `Kinetic-based techno-economic and life cycle assessment of slaughterhouse waste co-digestion for renewable natural gas production. Chemical Engineering Journal 2026 <https://doi.org/10.1016/j.cej.2026.173365>`__
 
@@ -65,7 +73,9 @@ Waste valorization
 Biomanufacturing and biorefining
 --------------------------------
 
-21. `Integrated techno-economic and life cycle assessment of 3-hydroxypropionic acid bioproduction from a glycerol-molasses blend. Bioresource Technology 2026 <https://doi.org/10.1016/j.biortech.2026.135400>`__
+25. `Turning the Tide on Sargassum: A BioSTEAM Techno-Economic Analysis for a Sargassum Biorefinery. Princeton University Senior Thesis 2026 <https://theses-dissertations.princeton.edu/handle/88435/dsp01pz50h060k>`__
+
+#. `Integrated techno-economic and life cycle assessment of 3-hydroxypropionic acid bioproduction from a glycerol-molasses blend. Bioresource Technology 2026 <https://doi.org/10.1016/j.biortech.2026.135400>`__
 
 #. `Rational engineering to enhance C8-fatty acid biosynthesis in Picosynechococcus sp. PCC 7002. Metabolic Engineering 2026 <https://doi.org/10.1016/j.ymben.2026.03.014>`__
 

@@ -545,7 +545,8 @@ def create_conventional_wastewater_treatment_system(ins, outs,
 
     Examples
     --------
-    >>> from biosteam import Stream, create_conventional_wastewater_treatment_system, settings
+    >>> from biosteam import Stream, create_conventional_wastewater_treatment_system, settings, default
+    >>> default()
     >>> settings.set_thermo(create_conventional_wastewater_treatment_system.fthermo())
     >>> feed = Stream(
     ...     ID='wastewater', 
@@ -588,134 +589,134 @@ def create_conventional_wastewater_treatment_system(ins, outs,
     >>> wwt_sys.show('cwt100')
     System: wastewater_treatment_sys
     Highest convergence error among components in recycle
-    stream M604-0 after 16 loops:
-    - flow rate   1.13e+03 kmol/hr (0.84%)
-    - temperature 6.49e-05 K (2.1e-05%)
+    stream M604-0 after 5 loops:
+    - flow rate   1.13e+00 kmol/hr (0.0059%)
+    - temperature 1.14e-07 K (3.7e-08%)
     ins...
     [0] wastewater
         phase: 'l', T: 298.15 K, P: 101325 Pa
-        composition (%): Water              94.6
-                         Ethanol            0.000664
-                         AceticAcid         0.295
-                         Furfural           0.119
-                         Glycerol           0.0328
-                         LacticAcid         0.318
-                         SuccinicAcid       0.0818
-                         DAP                0.0264
-                         AmmoniumSulfate    0.465
-                         HMF                0.0595
-                         Glucose            0.101
-                         Xylose             0.208
-                         Arabinose          0.383
-                         Extract            2.37
-                         Ash                0.0167
-                         Lignin             0.0503
-                         SolubleLignin      0.128
-                         GlucoseOligomer    0.244
-                         GalactoseOligomer  0.000617
-                         MannoseOligomer    0.000324
-                         XyloseOligomer     0.0862
-                         ArabinoseOligomer  0.0105
-                         Z_mobilis          0.00328
-                         Protein            0.0117
-                         Glucan             0.00503
-                         Xylan              0.00161
-                         Xylitol            0.148
-                         Cellobiose         0.0643
-                         Arabinan           0.000591
-                         Mannan             0.00209
-                         Galactan           0.000486
-                         Cellulase          0.122
-                         -----------------  5.01e+05 kg/hr
+        flow (%): Water              94.7
+                  Ethanol            0.000664
+                  AceticAcid         0.296
+                  Furfural           0.119
+                  Glycerol           0.0328
+                  LacticAcid         0.318
+                  SuccinicAcid       0.0818
+                  DAP                0.0264
+                  AmmoniumSulfate    0.465
+                  HMF                0.0595
+                  Glucose            0.101
+                  Xylose             0.208
+                  Arabinose          0.383
+                  Extract            2.37
+                  Ash                0.0167
+                  Lignin             0.0504
+                  SolubleLignin      0.128
+                  GlucoseOligomer    0.22
+                  GalactoseOligomer  0.000556
+                  MannoseOligomer    0.000291
+                  XyloseOligomer     0.0759
+                  ArabinoseOligomer  0.00925
+                  Z_mobilis          0.00328
+                  Protein            0.0117
+                  Glucan             0.00503
+                  Xylan              0.00161
+                  Xylitol            0.148
+                  Cellobiose         0.0643
+                  Arabinan           0.000591
+                  Mannan             0.00209
+                  Galactan           0.000487
+                  Cellulase          0.122
+                  -----------------  5.01e+05 kg/hr
     outs...
     [0] biogas
-        phase: 'g', T: 307.76 K, P: 101325 Pa
-        composition (%): Water         3.18
-                         Ethanol       2.46e-05
-                         AceticAcid    0.0019
-                         Furfural      0.00296
-                         Glycerol      1.43e-08
-                         LacticAcid    8.25e-07
-                         SuccinicAcid  2.88e-09
-                         CH4           26.6
-                         CO2           70.2
-                         ------------  2.13e+04 kg/hr
+        phase: 'g', T: 307.77 K, P: 101325 Pa
+        flow (%): Water         3.18
+                  Ethanol       2.46e-05
+                  AceticAcid    0.0019
+                  Furfural      0.00296
+                  Glycerol      1.43e-08
+                  LacticAcid    8.26e-07
+                  SuccinicAcid  2.88e-09
+                  CH4           26.6
+                  CO2           70.2
+                  ------------  2.12e+04 kg/hr
     [1] sludge
         phase: 'l', T: 307.88 K, P: 101325 Pa
-        composition (%): Water              46
-                         Ethanol            5.26e-05
-                         AceticAcid         0.0267
-                         Glycerol           0.0048
-                         LacticAcid         0.0262
-                         SuccinicAcid       0.012
-                         DAP                0.0976
-                         AmmoniumSulfate    1.72
-                         SO2                0.000601
-                         Arabinose          0.0338
-                         Extract            0.195
-                         Ash                2.56
-                         NaOH               1.58
-                         Lignin             7.54
-                         SolubleLignin      0.0105
-                         GlucoseOligomer    0.0312
-                         GalactoseOligomer  7.88e-05
-                         MannoseOligomer    4.13e-05
-                         XyloseOligomer     0.011
-                         ArabinoseOligomer  0.00134
-                         Z_mobilis          0.0406
-                         Protein            0.143
-                         Glucan             0.0229
-                         Xylan              0.0226
-                         Xylitol            0.0217
-                         Cellobiose         0.00568
-                         Arabinan           0.0103
-                         Mannan             0.0363
-                         Galactan           0.00847
-                         WWTsludge          39.8
-                         Cellulase          0.01
-                         -----------------  2.57e+03 kg/hr
+        flow (%): Water              79
+                  Ethanol            2.01e-05
+                  AceticAcid         0.0102
+                  Glycerol           0.00183
+                  LacticAcid         0.00998
+                  SuccinicAcid       0.00457
+                  DAP                0.0383
+                  AmmoniumSulfate    0.675
+                  SO2                0.000229
+                  Arabinose          0.0129
+                  Extract            0.0744
+                  Ash                0.943
+                  NaOH               0.613
+                  Lignin             2.84
+                  SolubleLignin      0.004
+                  GlucoseOligomer    0.0107
+                  GalactoseOligomer  2.7e-05
+                  MannoseOligomer    1.42e-05
+                  XyloseOligomer     0.00369
+                  ArabinoseOligomer  0.00045
+                  Z_mobilis          0.0155
+                  Protein            0.0547
+                  Glucan             0.284
+                  Xylan              0.0917
+                  Xylitol            0.00827
+                  Cellobiose         0.00217
+                  Arabinan           0.0421
+                  Mannan             0.149
+                  Galactan           0.0346
+                  WWTsludge          15.1
+                  Cellulase          0.00382
+                  -----------------  6.75e+03 kg/hr
     [2] RO_treated_water
         phase: 'l', T: 307.79 K, P: 101325 Pa
-        composition (%): Water  100
-                         -----  4.16e+05 kg/hr
+        flow (%): Water  100
+                  -----  4.32e+05 kg/hr
     [3] brine
         phase: 'l', T: 307.79 K, P: 101325 Pa
-        composition (%): Water              48.7
-                         Ethanol            1.35e-05
-                         AceticAcid         0.00609
-                         Furfural           0.00244
-                         Glycerol           0.000675
-                         LacticAcid         0.00763
-                         SuccinicAcid       0.00169
-                         DAP                1.11
-                         AmmoniumSulfate    19.6
-                         HMF                0.00124
-                         SO2                0.01
-                         Glucose            0.00244
-                         Xylose             0.00861
-                         Arabinose          0.00791
-                         Extract            0.0568
-                         Ash                0.267
-                         NaOH               23.5
-                         Lignin             0.519
-                         SolubleLignin      0.00306
-                         GlucoseOligomer    0.00576
-                         GalactoseOligomer  1.46e-05
-                         MannoseOligomer    7.63e-06
-                         XyloseOligomer     0.00203
-                         ArabinoseOligomer  0.000248
-                         Z_mobilis          1.99e-05
-                         Protein            7.32e-05
-                         Glucan             0.206
-                         Xylan              0.0657
-                         Xylitol            0.00305
-                         Cellobiose         0.00133
-                         Arabinan           0.0237
-                         Mannan             0.0837
-                         Galactan           0.0195
-                         WWTsludge          5.9
-                         Cellulase          0.00292
-                         -----------------  1.12e+04 kg/hr
+        flow (%): Water              49.3
+                  Ethanol            1.31e-05
+                  AceticAcid         0.00593
+                  Furfural           0.00238
+                  Glycerol           0.000658
+                  LacticAcid         0.00742
+                  SuccinicAcid       0.00164
+                  DAP                1.12
+                  AmmoniumSulfate    19.8
+                  HMF                0.0012
+                  SO2                0.00974
+                  Glucose            0.00205
+                  Xylose             0.00838
+                  Arabinose          0.00771
+                  Extract            0.0554
+                  Ash                0.172
+                  NaOH               23.2
+                  Lignin             0.523
+                  SolubleLignin      0.00298
+                  GlucoseOligomer    0.00504
+                  GalactoseOligomer  1.28e-05
+                  MannoseOligomer    6.69e-06
+                  XyloseOligomer     0.00174
+                  ArabinoseOligomer  0.000212
+                  Z_mobilis          1.94e-05
+                  Protein            7.12e-05
+                  Glucan             0.0523
+                  Xylan              0.0164
+                  Xylitol            0.00297
+                  Cellobiose         0.00129
+                  Arabinan           0.00105
+                  Mannan             0.00369
+                  Galactan           0.000861
+                  WWTsludge          5.71
+                  Cellulase          0.00284
+                  -----------------  1.16e+04 kg/hr
     
     """
     biogas, sludge, RO_treated_water, brine = outs

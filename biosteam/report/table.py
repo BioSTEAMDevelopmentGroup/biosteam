@@ -473,7 +473,7 @@ def lca_displacement_allocation_table(systems, key, items,
             try: ind = index[hu.agent.ID]
             except: continue
             impact = sys.operating_hours * hu.get_impact(key)
-            cf, basis = hu.get_CF(key)
+            cf, basis = hu.get_CF(hu.agent.ID, key)
             data[ind, 0] = f"{cf} [{impact_units}{basis}]"
             data[ind, col + 1] = impact / item_flow
         for i, subdct in other_values.items():
