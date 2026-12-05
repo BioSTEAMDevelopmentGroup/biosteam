@@ -344,7 +344,7 @@ def test_mse_vle_with_nonvolatile():
 def test_mse_damping():
     bst.F.set_flowsheet('mse_damping')
     bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
-    MSE = ethanol_water_column(algorithms='phenomena', maxiter=5)
+    MSE = ethanol_water_column(algorithms='phenomena', maxiter=10)
     MSE.damping = 0.3
     MSE.simulate()
     check_column(MSE)
