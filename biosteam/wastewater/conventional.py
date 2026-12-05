@@ -546,7 +546,7 @@ def create_conventional_wastewater_treatment_system(ins, outs,
     Examples
     --------
     >>> from biosteam import Stream, create_conventional_wastewater_treatment_system, settings, default
-    >>> default()
+    >>> default(flowsheet=True)
     >>> settings.set_thermo(create_conventional_wastewater_treatment_system.fthermo())
     >>> feed = Stream(
     ...     ID='wastewater', 

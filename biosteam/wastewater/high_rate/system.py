@@ -311,7 +311,7 @@ def create_high_rate_wastewater_treatment_system(
     
     >>> from biosteam import Stream, create_high_rate_wastewater_treatment_system, settings, default
     >>> from biorefineries import cornstover as cs
-    >>> default()
+    >>> default(flowsheet=True)
     >>> settings.set_thermo(cs.create_chemicals())
     >>> feed = Stream(
     ...     ID='wastewater', 
@@ -485,7 +485,7 @@ def create_high_rate_wastewater_treatment_system(
     
     >>> from biosteam import Stream, create_high_rate_wastewater_treatment_system, settings, default
     >>> from biorefineries import cornstover as cs
-    >>> default()
+    >>> default(flowsheet=True)
     >>> settings.set_thermo(cs.create_chemicals())
     >>> feed = Stream(
     ...     ID='wastewater', 
@@ -528,7 +528,7 @@ def create_high_rate_wastewater_treatment_system(
     >>> wwt_sys.show('cwt100')
     System: wastewater_sys
     Highest convergence error among components in recycle
-    stream M603_2-0 after 6 loops:
+    stream M603-0 after 6 loops:
     - flow rate   5.35e+00 kmol/hr (0.026%)
     - temperature 4.22e-04 K (0.00014%)
     ins...

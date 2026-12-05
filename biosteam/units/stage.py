@@ -70,13 +70,16 @@ compiled_surrogate_column_function = JitSignature(
     T=float64[:],  
     y=float64[:, :], 
     K=float64[:, :], 
-    dlogK_dTinv=float64[:, :],
+    T1=float64[:],
+    T2=float64[:],
+    K_T1=float64[:, :],
+    K_T2=float64[:, :],
     hV=float64[:],
     hL=float64[:], 
     
     # Input variables
     Sb=float64[:],
-    logSb1=float64[:],
+    logSb=float64[:],
     
     # Column variables
     N_stages=int16,
@@ -105,8 +108,6 @@ compiled_surrogate_column_function = JitSignature(
     hL_ref=float64[:],
     CV=float64[:],
     CL=float64[:],
-    Kbmax=float64[:],
-    Kbmin=float64[:],   
     
     # For invariable components
     iV=float64[:],
@@ -117,73 +118,43 @@ compiled_surrogate_column_function = JitSignature(
     iCL=float64[:],
 )
 
-@njit(float64(float64[:], float64[:], float64, float64), cache=True)
-def Kb_bubble_point(x, alpha, Kbmin, Kbmax):
+@njit(float64(float64[:], float64[:]), cache=True)
+def Kb_bubble_point(x, alpha): # Eq. (39) in Wang et al. (2020)
     mask = x < 0
     if mask.any():
         x[mask] = 0
         x /= x.sum()
-    Kb = 1 / (alpha * x).sum()
-    if Kb < Kbmin: Kb = Kbmin
-    if Kb > Kbmax: Kb = Kbmax
-    return Kb
+    return 1 / (alpha * x).sum()
 
-@compiled_surrogate_column_function(output='Kb, alpha, A, B, hV_ref, hL_ref, Kbmin, Kbmax')
+@compiled_surrogate_column_function(output='Kb, alpha, A, B, hV_ref, hL_ref')
 def fit_surrogate_parameters(
-        N_stages, T, y, K, dlogK_dTinv, hV, hL, CV, CL
+        N_stages, T, y, K, T1, K_T1, T2, K_T2, hV, hL, CV, CL
     ):
-    # Column variables
-    logK = np.log(K + 1e-64)
-    w = y * dlogK_dTinv
-    w /= np.expand_dims(w.sum(axis=1), -1)
-    Kb = np.exp((logK * w).sum(axis=1))
+    # K-value model of the improved inside-out method in 
+    # Wang et al. (2020), Processes 8, 604, https://doi.org/10.3390/pr8050604.
+    # Weighting factors, Eq. (32)
+    y_over_K = y / (K + 1e-64)
+    w = y_over_K / np.expand_dims(y_over_K.sum(axis=1), -1)
+    
+    # Reference component K value, Eq. (15)
+    logKb = (np.log(K + 1e-64) * w).sum(axis=1)
+    Kb = np.exp(logKb)
     alpha = K / np.expand_dims(Kb, -1)
     
-    # Stage model variables
-    A = np.zeros(N_stages)
-    B = A.copy()
+    # ln Kb = A + B / T, Eqs. (17-19), where the reference 
+    # temperature T* is lumped into A. B is fit to Kb at the 
+    # temperatures of the adjacent stages, T1 and T2.
+    Kb_T1 = np.exp((np.log(K_T1 + 1e-64) * w).sum(axis=1))
+    Kb_T2 = np.exp((np.log(K_T2 + 1e-64) * w).sum(axis=1))
+    B = np.log(Kb_T1 / Kb_T2) / (1 / T1 - 1 / T2)
+    A = logKb - B / T
     hV_ref = hV - CV * T
     hL_ref = hL - CL * T
-    Kbmax = A.copy()
-    Kbmin = A.copy()
-    last = N_stages - 1
-    for i in range(N_stages):
-        if i == 0:
-            i0 = i
-            i1 = i + 1
-            T0 = T[i0]
-            T1 = T[i1]
-            if abs(T1 - T0) < 1e-9:
-                i1 = i + 2
-                T1 = T[i1]
-        elif i == last:
-            i0 = i - 1
-            i1 = i
-            T0 = T[i0]
-            T1 = T[i1]
-            if abs(T1 - T0) < 1e-9:
-                i0 = i - 2
-                T0 = T[i0]
-        else:
-            i0 = i - 1
-            i1 = i + 1
-            T0 = T[i0]
-            T1 = T[i1]
-        Kb0 = np.exp((logK[i0] * w[i]).sum())
-        Kb1 = np.exp((logK[i1] * w[i]).sum())
-        B[i] = np.log(Kb1 / Kb0) / (1/T1 - 1/T0)
-        A[i] = np.log(Kb[i]) - B[i] / T[i]
-        if Kb0 < Kb1: 
-            Kbmin[i] = Kb0
-            Kbmax[i] = Kb1
-        else:
-            Kbmin[i] = Kb1
-            Kbmax[i] = Kb0
-    return Kb, alpha, A, B, hV_ref, hL_ref, Kbmin, Kbmax
+    return Kb, alpha, A, B, hV_ref, hL_ref
 
 @compiled_surrogate_column_function(output='point')
 def Sb_to_point(Sb, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
-                Kbmin, Kbmax, A, B, N_chemicals):
+                A, B, N_chemicals):
     S = alpha * np.expand_dims(Sb, -1)
     xL = MESH.bottom_flow_rates(
         S, 
@@ -197,7 +168,7 @@ def Sb_to_point(Sb, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
     yV = xL * S
     Kb = np.zeros(N_stages)
     for i in range(N_stages):
-        Kb[i] = Kb_bubble_point(x[i], alpha[i], Kbmin[i], Kbmax[i])
+        Kb[i] = Kb_bubble_point(x[i], alpha[i])
     T = B / (np.log(Kb) - A)
     n = N_chemicals
     point = np.zeros((N_stages, n * 2 + 1))
@@ -208,19 +179,17 @@ def Sb_to_point(Sb, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
 
 @compiled_surrogate_column_function(output='residuals')
 def surrogate_residuals(
-        logSb1, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
-        Kbmin, Kbmax, A, B, hV_ref, CV, hL_ref, CL,
+        logSb, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
+        A, B, hV_ref, CV, hL_ref, CL,
         specified_variables, specified_values, feed_and_invariable_enthalpies, top_split, bottom_split,
         bulk_feed, full_condenser, H_magnitude, MWs, specifications_by_weight,
         ihV_ref, iCV, ihL_ref, iCL, iV, iL
     ):
     if full_condenser:
         Sb = np.zeros(N_stages)
-        Sb[1:] = np.exp(logSb1) - 1
+        Sb[1:] = np.exp(logSb)
     else:
-        Sb = np.exp(logSb1) - 1
-    Sb[Sb < 0] *= -1
-    Sb[Sb < 1e-12] = 1e-12
+        Sb = np.exp(logSb)
     S = alpha * np.expand_dims(Sb, -1)
     xL = MESH.bottom_flow_rates(
         S, 
@@ -235,7 +204,7 @@ def surrogate_residuals(
     V = yV.sum(axis=1)
     Kb = np.zeros(N_stages)
     for i in range(N_stages):
-        Kb[i] = Kb_bubble_point(x[i], alpha[i], Kbmin[i], Kbmax[i])
+        Kb[i] = Kb_bubble_point(x[i], alpha[i])
     T = B / (np.log(Kb) - A)
     hV = hV_ref + CV * T
     hL = hL_ref + CL * T
@@ -2202,6 +2171,7 @@ class MultiStageEquilibrium(Unit):
     preconditioning_relative_tolerance = 1e-3
     homotopy_continuation_steps = 10
     internal_homotopy_continuation_steps = 8
+    inside_vle_decomposition = 'sum rates'
     inside_maxiter = 100
     default_max_attempts = 2
     default_maxiter = 100
@@ -2839,7 +2809,6 @@ class MultiStageEquilibrium(Unit):
         x = np.zeros((N_stages, self._N_chemicals))
         y = x.copy()
         K = x.copy()
-        dlogK_dTinv = x.copy()
         hV = T.copy()
         hL = T.copy()
         CV = T.copy()
@@ -2864,7 +2833,7 @@ class MultiStageEquilibrium(Unit):
         iL = self._iL
         iy = self._iy
         ix = self._ix
-        decomp = self.vle_decomposition
+        decomp = self.inside_vle_decomposition
         bp = decomp == 'bubble point'
         if not bp: 
             sr = decomp == 'sum rates'
@@ -2875,7 +2844,6 @@ class MultiStageEquilibrium(Unit):
         for i, stage in enumerate(stages):
             partition = stage.partition
             Pi = P[i]
-            f = lambda Tinv: np.log(stage.K_model(partition.y, partition.x, 1 / Tinv[0], Pi))
             if bp: 
                 partition._run_decoupled_KTvle(P=Pi)
             elif sr:
@@ -2895,7 +2863,6 @@ class MultiStageEquilibrium(Unit):
                     partition._run_vle(update=False)
             else:
                 raise RuntimeError('unknown decomposition')
-            dlogK_dTinv[i] = approx_derivative(f, 1 / stage.T)[:, 0]
             T[i] = Ti = partition.T
             x[i] = xi = partition.x
             y[i] = yi = partition.y
@@ -2922,9 +2889,33 @@ class MultiStageEquilibrium(Unit):
             total_feed_flows = self._total_feed_flows
             bulk_feed = self._bulk_feed
         self.update_invariable_enthalpies()
+        # K values at the temperatures of the adjacent stages, T1 and T2 
+        # (Wang et al., 2020); end stages use their only adjacent stage.
+        T1 = T.copy()
+        T2 = T.copy()
+        K_T1 = K.copy()
+        K_T2 = K.copy()
+        last = N_stages - 1
+        for i, stage in enumerate(stages):
+            if i == 0:
+                i1 = i
+                i2 = i + 1
+                if abs(T[i2] - T[i1]) < 1e-9: i2 = i + 2
+            elif i == last:
+                i1 = i - 1
+                i2 = i
+                if abs(T[i2] - T[i1]) < 1e-9: i1 = i - 2
+            else:
+                i1 = i - 1
+                i2 = i + 1
+            partition = stage.partition
+            T1[i] = T[i1]
+            T2[i] = T[i2]
+            K_T1[i] = partition.K_model(y[i], x[i], T1[i], P[i])
+            K_T2[i] = partition.K_model(y[i], x[i], T2[i], P[i])
         V_over_L = np.array([i.B for i in stages])
-        Kb, alpha, A, B, hV_ref, hL_ref, Kbmin, Kbmax = fit_surrogate_parameters(
-            N_stages, T, y, K, dlogK_dTinv, hV, hL, CV, CL
+        Kb, alpha, A, B, hV_ref, hL_ref = fit_surrogate_parameters(
+            N_stages, T, y, K, T1, K_T1, T2, K_T2, hV, hL, CV, CL,
         )
         Sb = Kb * V_over_L
         full_condenser = (
@@ -2935,7 +2926,7 @@ class MultiStageEquilibrium(Unit):
         args = (
             N_stages, alpha, feed_flows, 
             self._neg_asplit, self._neg_bsplit,
-            Kbmin, Kbmax, A, B, hV_ref, CV, hL_ref, CL,
+            A, B, hV_ref, CV, hL_ref, CL,
             self._specified_variables, self._specified_values, 
             self._feed_and_invariable_enthalpies, 
             self._top_split, self._bottom_split,
@@ -2944,21 +2935,20 @@ class MultiStageEquilibrium(Unit):
             ihV_ref, iCV, ihL_ref, iCL, iV, iL,
         )
         f = surrogate_residuals
-        jac = lambda logSb1, *args: approx_derivative(f, logSb1, args=args)
-        logSb1, *self._inside_info = fsolve(
-            f, np.log(Sb + 1), fprime=jac, full_output=True, args=args,
+        jac = lambda logSb, *args: approx_derivative(f, logSb, args=args)
+        logSb, *self._inside_info = fsolve(
+            f, np.log(Sb), fprime=jac, full_output=True, args=args,
             maxfev=self.maxiter * 10, xtol=self.relative_tolerance / 1000,
         )
         if full_condenser:
             Sb = np.zeros(N_stages)
-            Sb[1:] = np.exp(logSb1) - 1
+            Sb[1:] = np.exp(logSb)
         else:
-            Sb = np.exp(logSb1) - 1
-        Sb[Sb < 0] *= -1
+            Sb = np.exp(logSb)
         point = Sb_to_point(
             Sb, N_stages, alpha, feed_flows, 
             self._neg_asplit, self._neg_bsplit,
-            Kbmin, Kbmax, A, B, self._N_chemicals
+            A, B, self._N_chemicals
         )
         return point
     
@@ -3386,8 +3376,8 @@ class MultiStageEquilibrium(Unit):
                         self._top_split, self._bottom_split, 
                         N_stages, self._total_feed_flows, self._bulk_feed,
                     )
-                    top_flows = xs * Vs[:, None]
-                    bottom_flows = ys * Ls[:, None]
+                    top_flows = ys * Vs[:, None]
+                    bottom_flows = xs * Ls[:, None]
                     self.set_all_flow_rates(top_flows, bottom_flows)
                     for i in range(self.sequential_runs_init): self._run_sequential()
                     if self.vle_decomposition is None: self.default_vle_decomposition()
@@ -3786,7 +3776,9 @@ class MultiStageEquilibrium(Unit):
     def update_pseudo_vle(self):
         P = self.P
         if 'K' not in self.partition_data:
-            for n, i in enumerate(self.stages): 
+            for n, i in enumerate(self.stages):
+                mixer = i.mixer
+                mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
                 i.partition._run_decoupled_Kfgas(P=P[n])
                 i._update_separation_factors()
         if getattr(self, 'tracking', False):
