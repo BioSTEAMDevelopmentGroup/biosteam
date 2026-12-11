@@ -4635,6 +4635,7 @@ class System:
             described_units: Optional[Iterable[Stream]]=None,
             main_product: Optional[Stream]=None,
             machine_readable: Optional[bool]=False,
+            monetary_units: Optional[tuple[str, float]]=None,
             **stream_properties
         ):
         """
@@ -4655,6 +4656,7 @@ class System:
             * 'Stream table': Material flow rates and thermal conditions of all streams.
             * 'Utilities': Utility requirements and costs for each unit operation.
             * 'Design requirements': Detailed design results for each unit operation.
+            * 'Equipment scale-up': Exponential scaling factors of equipment purchase costs.
             * 'Reactions': Stoichiometric reactions modeled in the system.
             * 'Water mass balance': Mass balance of water including input, output, and reacted streams.
             * 'CAPEX': Capital expenditures accounting.
@@ -4677,6 +4679,9 @@ class System:
             an index.md file (summary and description of all files), a
             flowsheet.txt file (ASCII diagram), and a CSV file for each
             table. Defaults to False.
+        monetary_units :
+            Name of currency and its exchange rate per USD (e.g., ('SGD', 1.3))
+            to report all monetary results in. Defaults to USD.
         **stream_properties : str
             Additional stream properties and units as key-value pairs (e.g. T='degC', flow='gpm', H='kW', etc..)
 
@@ -4706,6 +4711,7 @@ class System:
                 'Stream table',
                 'Utilities',
                 'Design requirements',
+                'Equipment scale-up',
                 'Reactions',
                 'Water mass balance',
             }
@@ -4731,15 +4737,19 @@ class System:
             stream_products = ()
         tables = self._report_tables(
             sheets, stage, allocation_method, products, stream_products,
-            described_units, main_product, stream_properties,
+            described_units, main_product, monetary_units, stream_properties,
         )
         if machine_readable:
             tea = self.TEA
             heat_utilities = self.heat_utilities
             power_utility = self.power_utility
+            if monetary_units is None:
+                currency, exchange_rate = 'USD', 1
+            else:
+                currency, exchange_rate = monetary_units
             summary = [
-                ('purchase_cost', lambda: self.purchase_cost, 'USD'),
-                ('installed_equipment_cost', lambda: self.installed_equipment_cost, 'USD'),
+                ('purchase_cost', lambda: self.purchase_cost * exchange_rate, currency),
+                ('installed_equipment_cost', lambda: self.installed_equipment_cost * exchange_rate, currency),
                 ('heating_duty', lambda: sum([i.duty for i in heat_utilities if i.flow * i.duty > 0]), 'kJ/hr'),
                 ('cooling_duty', lambda: -sum([i.duty for i in heat_utilities if i.flow * i.duty < 0]), 'kJ/hr'),
                 ('electricity_consumption', lambda: power_utility.consumption, 'kW'),
@@ -4748,9 +4758,9 @@ class System:
             if self.operating_hours: # Yearly values
                 summary.extend([
                     ('operating_hours', lambda: self.operating_hours, 'hr/yr'),
-                    ('sales', lambda: self.sales, 'USD/yr'),
-                    ('material_cost', lambda: self.material_cost, 'USD/yr'),
-                    ('utility_cost', lambda: self.utility_cost, 'USD/yr'),
+                    ('sales', lambda: self.sales * exchange_rate, f'{currency}/yr'),
+                    ('material_cost', lambda: self.material_cost * exchange_rate, f'{currency}/yr'),
+                    ('utility_cost', lambda: self.utility_cost * exchange_rate, f'{currency}/yr'),
                     ('yearly_heating_duty', self.get_heating_duty, 'kJ/yr'),
                     ('yearly_cooling_duty', self.get_cooling_duty, 'kJ/yr'),
                     ('yearly_electricity_consumption', self.get_electricity_consumption, 'kWh/yr'),
@@ -4758,10 +4768,10 @@ class System:
                 ])
             if tea is not None:
                 summary.extend([
-                    ('TCI', lambda: tea.TCI, 'USD'),
-                    ('VOC', lambda: tea.VOC, 'USD/yr'),
-                    ('FOC', lambda: tea.FOC, 'USD/yr'),
-                    ('NPV', lambda: tea.NPV, 'USD'),
+                    ('TCI', lambda: tea.TCI * exchange_rate, currency),
+                    ('VOC', lambda: tea.VOC * exchange_rate, f'{currency}/yr'),
+                    ('FOC', lambda: tea.FOC * exchange_rate, f'{currency}/yr'),
+                    ('NPV', lambda: tea.NPV * exchange_rate, currency),
                     ('IRR', lambda: tea.IRR, '-'),
                 ])
             if 'Flowsheet' in sheets:
@@ -4820,7 +4830,7 @@ class System:
 
     def _report_tables(self, sheets, stage, allocation_method, products,
                        stream_products, described_units, main_product,
-                       stream_properties):
+                       monetary_units, stream_properties):
         # Return (sheet name, tables) pairs in the order they are reported
         tea = self.TEA
         units = sorted(self.units, key=lambda x: x.line)
@@ -4828,8 +4838,8 @@ class System:
         tables = []
         if 'Itemized costs' in sheets:
             if tea:
-                tables.append(('Itemized costs', [report.cost_table(tea)]))
-                tables.append(('Cash flow', [tea.get_cashflow_table()]))
+                tables.append(('Itemized costs', [report.cost_table(tea, monetary_units)]))
+                tables.append(('Cash flow', [tea.get_cashflow_table(monetary_units)]))
             else:
                 warn(f'Cannot find TEA object in {repr(self)}. Ignoring TEA sheets.',
                      RuntimeWarning, stacklevel=3)
@@ -4844,13 +4854,16 @@ class System:
 
         if 'Utilities' in sheets:
             tables.append(('Utilities', [
-                *report.heat_utility_tables(cost_units),
-                report.power_utility_table(cost_units),
-                *report.other_utilities_table(cost_units),
+                *report.heat_utility_tables(cost_units, monetary_units),
+                report.power_utility_table(cost_units, monetary_units),
+                *report.other_utilities_table(cost_units, monetary_units),
             ]))
 
         if 'Design requirements' in sheets:
-            tables.append(('Design requirements', report.unit_result_tables(cost_units)))
+            tables.append(('Design requirements', report.unit_result_tables(cost_units, monetary_units=monetary_units)))
+
+        if 'Equipment scale-up' in sheets:
+            tables.append(('Equipment scale-up', [report.scaled_up_equipment_table(units)]))
 
         if 'Reactions' in sheets:
             tables.append(('Reactions', report.unit_reaction_tables(units)))
@@ -4859,13 +4872,13 @@ class System:
             tables.append(('Water mass balance', [report.water_mass_balance_table(self)]))
 
         if 'CAPEX' in sheets:
-            CAPEX = tea.CAPEX_table()
+            CAPEX = tea.CAPEX_table(monetary_units=monetary_units)
             if not (CAPEX is NotImplemented):
                 tables.append(('CAPEX', [CAPEX]))
 
         if 'OPEX' in sheets:
-            VOC = tea.VOC_table(products=main_product or ())
-            FOC = tea.FOC_table()
+            VOC = tea.VOC_table(products=main_product or (), monetary_units=monetary_units)
+            FOC = tea.FOC_table(monetary_units=monetary_units)
             if FOC is NotImplemented:
                 OPEX = [VOC]
             else:
