@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use('Agg')
 import os
 import tempfile
+from unittest.mock import patch
 import pytest
 import biosteam as bst
 import numpy as np
@@ -379,6 +380,26 @@ def test_pump_types():
     assert P.design_results['Type'] != 'Centrifugal'
     assert_positive_costs(P)
 
+def test_pump_viscosity_required_only_for_default_selection():
+    bst.F.set_flowsheet('pump_without_viscosity')
+    bst.settings.set_thermo(['Water'], cache=True)
+    feed = bst.Stream(None, Water=200)
+
+    def missing_viscosity(stream):
+        raise RuntimeError("viscosity unavailable")
+
+    with patch.object(bst.Stream, 'nu', property(missing_viscosity)):
+        pump = bst.Pump(None, ins=feed, P=2e5, pump_type='Gear')
+        pump.simulate()
+        assert pump.design_results['Type'] == 'Gear'
+        assert pump.outs[0].P == 2e5
+        assert pump.power_utility.rate > 0
+
+        default_pump = bst.Pump(None, ins=feed.copy(), P=2e5)
+        with pytest.raises(RuntimeError, match="viscosity unavailable"):
+            default_pump.simulate()
+
+
 def test_vacuum_system_deduced_from_unit():
     bst.F.set_flowsheet('vacuum_system')
     bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
@@ -572,6 +593,7 @@ if __name__ == '__main__':
     test_single_phase_reactor_options()
     test_isenthalpic_valve_low_pressure()
     test_pump_types()
+    test_pump_viscosity_required_only_for_default_selection()
     test_vacuum_system_deduced_from_unit()
     test_adsorption_column_heuristic_design()
     test_adsorption_isotherm_fits()
