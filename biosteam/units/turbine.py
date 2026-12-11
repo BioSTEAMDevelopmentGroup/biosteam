@@ -11,6 +11,14 @@
 .. autoclass:: biosteam.units._turbine.Turbine
 .. autoclass:: biosteam.units._turbine.IsentropicTurbine
 
+References
+----------
+.. [1] Seider, W. D., Lewin,  D. R., Seader, J. D., Widagdo, S., Gani, R.,
+    & Ng, M. K. (2017). Product and Process Design Principles. Wiley.
+    Cost Accounting and Capital Cost Estimation (Chapter 16). Table 16.32,
+    power-recovery turbines (gas expanders), and the material factors
+    that accompany it.
+
 """
 
 import biosteam as bst
@@ -55,26 +63,33 @@ class Turbine(Unit, isabstract=True):
     }
     #: dict[str, TurbineCostAlgorithm] Cost algorithms by turbine type.
     baseline_cost_algorithms = {
-        'Default': TurbineCostAlgorithm(
+        'Vacuum discharge': TurbineCostAlgorithm(
+                psig_max=0.,
+                acfm_bounds=(0., 1e12),
+                hp_bounds=(200., 8e3),
+                cost=lambda Pc: 1350 * Pc ** 0.81,
+                CE=567,
+            ),
+        'Pressure discharge': TurbineCostAlgorithm(
                 psig_max=1e12,
                 acfm_bounds=(0., 1e12),
-                hp_bounds=(0., 1e12),
-                cost=lambda Pc: 0,
+                hp_bounds=(20., 5e3),
+                cost=lambda Pc: 600 * Pc ** 0.81,
                 CE=567,
             ),
     }
     material_factors = {
         'Carbon steel': 1.0,
-        'Stainless steel': 2.5,
-        'Nickel alloy': 5.0
+        'Stainless steel': 2.0,
+        'Nickel alloy': 2.5
     }
 
     P = bst.design_input('Outlet pressure', 'Pa', lb=0)
     eta = bst.design_input('Isentropic efficiency', lb=0, ub=1, default=0.3)
     turbine_type = bst.design_input(
-        catalog=baseline_cost_algorithms, default='Default',
-        doc="Type of turbine. If 'Default', the type will be determined "
-            "based on the outlet pressure.",
+        catalog=('Default', *baseline_cost_algorithms), default='Default',
+        doc="Type of turbine ('Vacuum discharge' or 'Pressure discharge'). "
+            "If 'Default', the type will be determined based on the outlet pressure.",
     )
     efficiency = bst.design_input(
         'Driver efficiency', lb=0, ub=1, default=0.65,
@@ -83,7 +98,7 @@ class Turbine(Unit, isabstract=True):
     )
     material = bst.design_input(
         catalog=material_factors,
-        purchase_item='Turbines(s)',
+        purchase_item='Turbine(s)',
         catalog_type='Material',
         default='Carbon steel',
     )
@@ -134,11 +149,11 @@ class Turbine(Unit, isabstract=True):
         design_results = self.design_results
         alg = self.baseline_cost_algorithms[design_results['Type']]
         acfm_lb, acfm_ub = alg.acfm_bounds
-        Pc = abs(self.power_utility.get_property('rate', 'hp'))
+        Pc = abs(self.design_results['Ideal power'] * self.eta) / 0.745699872 # Power extracted [hp]
         N = design_results['Turbines in parallel']
         Pc_per_turbine = Pc / N
         bounds_warning(self, 'power', Pc, 'hp', alg.hp_bounds)
-        self.baseline_purchase_costs['Turbines(s)'] = N * bst.CE / alg.CE * alg.cost(Pc_per_turbine)
+        self.baseline_purchase_costs['Turbine(s)'] = N * bst.CE / alg.CE * alg.cost(Pc_per_turbine)
 
 
 class IsentropicTurbine(Turbine, new_graphics=False):
