@@ -11,8 +11,8 @@ from ..._unit import design_input
 from .specification_factors import (pressure_vessel_material_factors,
                                     material_densities_lb_per_ft3)
 from . import flash_vessel_design as design
-from ...exceptions import bounds_warning, DesignWarning
-from warnings import warn
+from .vessel_materials import vessel_material_properties
+from ...exceptions import bounds_warning
 
 __all__ = ('PressureVessel',)
 
@@ -55,6 +55,13 @@ class PressureVessel:
         catalog=pressure_vessel_material_factors,
         default='Carbon steel',
     )
+    
+    vessel_material_grade = design_input(
+        default=None,
+        doc="Grade of the vessel material (e.g., 'SA-285 grade C' for carbon steel), "
+            "which sets the maximum allowable stress. If None, the first grade "
+            "available for the vessel material is used.",
+    )
 
     def _default_vessel_type(self):
         raise NotImplementedError('must define _default_vessel_type method')
@@ -91,18 +98,14 @@ class PressureVessel:
     def _horizontal_vessel_design(self, pressure, diameter, length, annular_diameter=0, check=True) -> dict:
         # Calculate vessel weight and wall thickness
         rho_M = material_densities_lb_per_ft3[self._vessel_material]
+        S, M = vessel_material_properties(
+            self, self._vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
         VW, VWT = design.compute_vessel_weight_and_wall_thickness(
-            pressure, diameter, length, rho_M, annular_diameter
+            pressure, diameter, length, rho_M, annular_diameter, S=S, M=M
         )
         if check:
-            if pressure < 14.68:
-                warning = DesignWarning.from_source(
-                    self, 
-                    'vacuum pressure vessel ASME codes not implemented yet; '
-                    'wall thickness may be inaccurate and stiffening rings may be '
-                    'required'
-                )
-                warn(warning)
             bounds_warning(self, 'Vessel weight', VW, 'lb',
                            self._bounds['Horizontal vessel weight'])
             bounds_warning(self, 'Vessel diameter', diameter, 'ft',
@@ -117,19 +120,15 @@ class PressureVessel:
     
     def _vertical_vessel_design(self, pressure, diameter, length, annular_diameter=0, check=True) -> dict:
         rho_M = material_densities_lb_per_ft3[self._vessel_material]
+        S, M = vessel_material_properties(
+            self, self._vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
         VW, VWT = design.compute_vessel_weight_and_wall_thickness(
-            pressure, diameter, length, rho_M, annular_diameter
+            pressure, diameter, length, rho_M, annular_diameter, S=S, M=M
         )
         Design = {}
         if check:
-            if pressure < 14.68:
-                warning = DesignWarning.from_source(
-                    self, 
-                    'vacuum pressure vessel ASME codes not implemented yet; '
-                    'wall thickness may be inaccurate and stiffening rings may be '
-                    'required'
-                )
-                warn(warning)
             bounds_warning(self, 'Vessel weight', VW, 'lb',
                            self._bounds['Vertical vessel weight'])
             bounds_warning(self, 'Vessel length', length, 'ft',

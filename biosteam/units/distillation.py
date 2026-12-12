@@ -52,7 +52,6 @@ from .._unit import design_input
 from .splitting import MockSplitter
 from .._graphics import vertical_column_graphics
 from scipy.optimize import brentq
-from warnings import warn
 import biosteam as bst
 from math import inf, sqrt, exp, pi
 from .heat_exchange import HXutility
@@ -86,6 +85,10 @@ class RefluxDrum(design.PressureVessel, Unit):
         * [1] Liquid product
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     has_glycol_groups=False : bool
         True if glycol groups are present in the mixture.
     has_amine_groups=False : bool
@@ -201,6 +204,10 @@ class Distillation(Unit, isabstract=True):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -369,6 +376,13 @@ class Distillation(Unit, isabstract=True):
         self._vessel_material = vessel_material
         F_M = self.F_M
         F_M['Rectifier tower'] = F_M['Stripper tower'] = F_M['Tower'] = distillation_column_material_factors[vessel_material]
+
+    vessel_material_grade = design_input(
+        default=None,
+        doc="Grade of the vessel material (e.g., 'SA-285 grade C' for carbon steel), "
+            "which sets the maximum allowable stress. If None, the first grade "
+            "available for the vessel material is used.",
+    )
 
     def _init(self,
             LHK,
@@ -938,7 +952,7 @@ class Distillation(Unit, isabstract=True):
         L = bottoms_product.F_mass # To get liquid going down
         F_LV = design.compute_flow_parameter(L, V, rho_V, rho_L)
         C_sbf = design.compute_max_capacity_parameter(TS, F_LV)
-        sigma = condensate.get_property('sigma', 'dyn/cm')
+        sigma = bottoms_product.get_property('sigma', 'dyn/cm')
         U_f = design.compute_max_vapor_velocity(C_sbf, sigma, rho_L, rho_V, F_F, A_ha)
         A_dn = self._downcomer_area_fraction
         if A_dn is None:
@@ -948,10 +962,10 @@ class Distillation(Unit, isabstract=True):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
         if is_divided:
             Design['Rectifier stages'] = Rstages
             Design['Stripper stages'] =  Sstages
@@ -959,15 +973,15 @@ class Distillation(Unit, isabstract=True):
             Design['Stripper height'] = H_S = design.compute_tower_height(TS, Sstages-1) * 3.28
             Design['Rectifier diameter'] = R_diameter
             Design['Stripper diameter'] = S_diameter
-            Design['Rectifier wall thickness'] = tv = design.compute_tower_wall_thickness(Po, R_diameter, H_R)
-            Design['Stripper wall thickness'] = tv = design.compute_tower_wall_thickness(Po, S_diameter, H_S)
-            Design['Rectifier weight'] = design.compute_tower_weight(R_diameter, H_R, tv, rho_M)
-            Design['Stripper weight'] = design.compute_tower_weight(S_diameter, H_S, tv, rho_M)
+            Design['Rectifier wall thickness'] = tv_R = design.compute_tower_wall_thickness(Po, R_diameter, H_R, S=S, M=M)
+            Design['Stripper wall thickness'] = tv_S = design.compute_tower_wall_thickness(Po, S_diameter, H_S, S=S, M=M)
+            Design['Rectifier weight'] = design.compute_tower_weight(R_diameter, H_R, tv_R, rho_M)
+            Design['Stripper weight'] = design.compute_tower_weight(S_diameter, H_S, tv_S, rho_M)
         else:
             Design['Actual stages'] = Rstages + Sstages
             Design['Height'] = H = design.compute_tower_height(TS, Rstages+Sstages-2) * 3.28
             Design['Diameter'] = Di = max((R_diameter, S_diameter))
-            Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+            Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
             Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
         self._simulate_components()
     
@@ -1245,6 +1259,10 @@ class BinaryDistillation(Distillation, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -1823,6 +1841,10 @@ class ShortcutColumn(Distillation, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -2243,6 +2265,10 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -2423,6 +2449,7 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
     tray_type = Distillation.tray_type
     tray_material = Distillation.tray_material
     vessel_material = Distillation.vessel_material
+    vessel_material_grade = Distillation.vessel_material_grade
     
     def _actual_stages(self):
         """Return a tuple with the actual number of stages for the rectifier and the stripper."""
@@ -2481,17 +2508,15 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-       
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
-            
         Design['Theoretical stages'] = self.N_stages
         Design['Actual stages'] = actual_stages = self._actual_stages()
         Design['Height'] = H = design.compute_tower_height(TS, actual_stages) * 3.28
         Design['Diameter'] = Di = diameter
-        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
+        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
         Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
 
     def _cost(self):
@@ -2550,6 +2575,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -2700,6 +2729,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     tray_type = Distillation.tray_type
     tray_material = Distillation.tray_material
     vessel_material = Distillation.vessel_material
+    vessel_material_grade = Distillation.vessel_material_grade
     vacuum_system_preference: str = design_input(
         default='Liquid-ring pump',
         doc="If a vacuum system is needed, it will choose one according to this "
@@ -2907,8 +2937,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         for i in self.stage_reactions:
             partition = partitions[i]
             vapor, liquid = partition.outs
+            # The holdup is stored on the partition (the source of the liquid) 
+            # so that reaction rates can find it from the liquid stream.
             if liquid.isempty():
-                stages[i].liquid_holdup_volume = 0
+                partition.liquid_holdup_volume = 0
                 continue
             elif vapor.isempty():
                 Ks = 0
@@ -2924,7 +2956,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             qL = liquid.get_total_flow('gal/min')
             CL = 0.362 + 0.317 * exp(-3.5 * weir_height)
             hL = Phi_e * (hw + CL * (qL / (Lw * Phi_e)) ** b) # equivalent height of clear liquid holdup [in]
-            stages[i].liquid_holdup_volume = hL * area * 0.00236155 # m3 
+            partition.liquid_holdup_volume = hL * area * 0.00236155 # m3 
        
     def estimate_diameter(self): # ft
         diameters = []
@@ -2961,17 +2993,17 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
         N_theoretical, N_actual = self._actual_stages()
         TS = self._tray_spacing
         Design['Theoretical stages'] = N_theoretical
         Design['Actual stages'] = actual_stages = N_actual - (bool(self.condenser) + bool(self.reboiler))
         Design['Height'] = H = design.compute_tower_height(TS, actual_stages) * 3.28
         Design['Diameter'] = Di = self.estimate_diameter()
-        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
+        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
         Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
 
     def _simulate_condenser_and_reboiler(self):

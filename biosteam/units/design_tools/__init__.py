@@ -9,6 +9,7 @@
 """
 from . import agitator
 from . import vacuum
+from . import vessel_materials
 from . import pressure_vessel
 from . import flash_vessel_design
 from . import cost_index
@@ -26,6 +27,7 @@ __all__ = (
     'MESH',
     *agitator.__all__,
     *cost_index.__all__,
+    *vessel_materials.__all__,
     *pressure_vessel.__all__,
     *vacuum.__all__,
     *flash_vessel_design.__all__,
@@ -40,6 +42,7 @@ __all__ = (
 )
 
 from .agitator import *
+from .vessel_materials import *
 from .pressure_vessel import *
 from .specification_factors import *
 from .column_design import *

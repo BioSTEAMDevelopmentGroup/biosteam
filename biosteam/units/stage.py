@@ -27,7 +27,6 @@ from copy import copy
 from scipy.optimize import fsolve, least_squares
 # from cyipopt import minimize_ipopt
 from scipy.optimize._numdiff import approx_derivative
-from scipy.differentiate import jacobian
 from scipy.spatial.distance import cdist
 from collections import deque
 from .. import Unit
@@ -64,6 +63,7 @@ class ResidualProfile(NamedTuple):
 compiled_surrogate_column_function = JitSignature(
     # Output variables
     residuals=float64[:],
+    jacobian=float64[:, :],
     point=float64[:, :],
     
     # Intermediate variables
@@ -243,6 +243,138 @@ def surrogate_residuals(
         else:
             raise RuntimeError('unknown specification')
     return residuals
+
+@compiled_surrogate_column_function(output='jacobian')
+def surrogate_jacobian(
+        logSb, N_stages, alpha, feed_flows, neg_asplit, neg_bsplit,
+        A, B, hV_ref, CV, hL_ref, CL,
+        specified_variables, specified_values, feed_and_invariable_enthalpies, top_split, bottom_split,
+        bulk_feed, full_condenser, H_magnitude, MWs, specifications_by_weight,
+        ihV_ref, iCV, ihL_ref, iCL, iV, iL
+    ):
+    # Analytic Jacobian of `surrogate_residuals` with respect to logSb;
+    # jacobian[i, j] is the derivative of residual i with respect to logSb[j].
+    if full_condenser:
+        Sb = np.zeros(N_stages)
+        Sb[1:] = np.exp(logSb)
+    else:
+        Sb = np.exp(logSb)
+    S = alpha * np.expand_dims(Sb, -1)
+    last = N_stages - 1
+    
+    # The component material balances are tridiagonal, M @ xL = feed_flows,
+    # with `neg_bsplit` as the lower diagonal, (1 + S) as the diagonal, and
+    # (neg_asplit * S) as the upper diagonal. The factors of Thomas' algorithm
+    # (m, b, c) are reused to solve for the derivatives of xL.
+    b = 1. + S
+    c = np.expand_dims(neg_asplit[1:], -1) * S[1:]
+    m = np.zeros((last, alpha.shape[1]))
+    xL = feed_flows.copy()
+    for i in range(last):
+        inext = i + 1
+        m[i] = neg_bsplit[i] / b[i]
+        b[inext] -= m[i] * c[i]
+        xL[inext] -= m[i] * xL[i]
+    xL[last] /= b[last]
+    for i in range(last - 1, -1, -1):
+        xL[i] = (xL[i] - c[i] * xL[i + 1]) / b[i]
+    yV = xL * S
+    L = xL.sum(axis=1)
+    V = yV.sum(axis=1)
+    
+    # Negative liquid flow rates do not count towards the liquid 
+    # composition (as in `Kb_bubble_point`).
+    positive = np.ones(xL.shape)
+    for i in range(N_stages):
+        negative = xL[i] / L[i] < 0
+        if negative.any(): positive[i][negative] = 0.
+    xLp = xL * positive
+    Lp = xLp.sum(axis=1)
+    
+    # Kb = Lp / (alpha * xLp).sum(), Eq. (39) in Wang et al. (2020)
+    alphap = alpha * positive
+    alphaLp = (alphap * xLp).sum(axis=1)
+    logKb_minus_A = np.log(Lp / alphaLp) - A
+    T = B / logKb_minus_A
+    dTdlogKb = - T / logKb_minus_A
+    hV = hV_ref + CV * T
+    hL = hL_ref + CL * T
+    dHVdT = CV * V + iCV * iV
+    dHLdT = CL * L + iCL * iL
+    
+    # Mass flow rates
+    MWp = MWs * positive
+    mean_MW_L = (MWp * xLp).sum(axis=1) / Lp
+    MW_S = MWs * S
+    mV = (MW_S * xL).sum(axis=1)
+    
+    N = N_stages - full_condenser
+    jacobian = np.zeros((N, N))
+    for j in range(full_condenser, N_stages):
+        # Derivative of the material balance with respect to logSb[j]:
+        # M @ dxL = - dM @ xL, which is only nonzero at stages j - 1 and j.
+        dxL = np.zeros(xL.shape)
+        dxL[j] = -yV[j]
+        if j == 0: 
+            start = 0
+        else:
+            start = j - 1
+            dxL[start] = -neg_asplit[j] * yV[j]
+        for i in range(start, last):
+            dxL[i + 1] -= m[i] * dxL[i]
+        dxL[last] /= b[last]
+        for i in range(last - 1, -1, -1):
+            dxL[i] = (dxL[i] - c[i] * dxL[i + 1]) / b[i]
+        
+        # Bulk flow rates
+        dL = dxL.sum(axis=1)
+        dV = (S * dxL).sum(axis=1)
+        dV[j] += V[j]
+        
+        # Temperatures, T = B / (log(Kb) - A)
+        dLp = (positive * dxL).sum(axis=1)
+        dT = dTdlogKb * (dLp / Lp - (alphap * dxL).sum(axis=1) / alphaLp)
+        
+        # Enthalpy flow rates
+        dHV = dHVdT * dT + hV * dV
+        dHL = dHLdT * dT + hL * dL
+        
+        # Mass flow rates
+        dmV = (MW_S * dxL).sum(axis=1)
+        dmV[j] += mV[j]
+        dmL = (
+            mean_MW_L * dL 
+            + L * ((MWp * dxL).sum(axis=1) - mean_MW_L * dLp) / Lp
+        )
+        
+        cj = j - full_condenser
+        for i in range(full_condenser, N_stages):
+            var = specified_variables[i]
+            value = specified_values[i]
+            ri = i - full_condenser
+            if var == 'Q':
+                dH = dHV[i] + dHL[i]
+                i0 = i - 1
+                if i0 != -1: 
+                    dH -= (1 - bottom_split[i0]) * dHL[i0]
+                i1 = i + 1
+                if i1 != N_stages: 
+                    dH -= (1 - top_split[i1]) * dHV[i1]
+                jacobian[ri, cj] = dH / H_magnitude
+            elif var == 'T':
+                jacobian[ri, cj] = -dT[i]
+            elif var == 'B':
+                jacobian[ri, cj] = dV[i] - dL[i] * value
+            elif var == 'W':
+                jacobian[ri, cj] = dmV[i] - dmL[i] * value
+            elif var == 'F':
+                if specifications_by_weight:
+                    jacobian[ri, cj] = -dmL[i]
+                else:
+                    jacobian[ri, cj] = -dL[i]
+            else:
+                raise RuntimeError('unknown specification')
+    return jacobian
 
 # %% Equation-oriented tools
 
@@ -2770,7 +2902,9 @@ class MultiStageEquilibrium(Unit):
         record.rotate()
         record[0] = result
         if self._best_result.r >= result.r: self._best_result = result
-        if self._convergence_analysis_mode: self._timer.measure()
+        if self._convergence_analysis_mode: 
+            self._timer.measure()
+            self._tracked_points.append(x1) # Before early termination
         residuals = np.array([i.r for i in record])
         mean = np.mean(residuals)
         if self.early_termination and mean > self._mean_residual * (1 - self.minimum_residual_reduction):
@@ -2792,7 +2926,6 @@ class MultiStageEquilibrium(Unit):
         else:
             raise RuntimeError(f'invalid algorithm {algorithm!r}')
         x1 = self._new_point(x1)
-        if self._convergence_analysis_mode: self._tracked_points[self.iter] = x1
         if self.internal_homotopy_continuation:
             conversion_homotopy = self.conversion_homotopy + self.internal_conversion_homotopy_step_size
             if conversion_homotopy < self.max_conversion_homotopy:
@@ -2853,9 +2986,15 @@ class MultiStageEquilibrium(Unit):
                 F_t = mol_t.sum()
                 mol_b = b.imol[IDs]
                 F_b  = mol_b.sum()
-                partition.y = mol_t / F_t if F_t else mol_t
-                partition.x = mol_b / F_b if F_b else mol_b
-                partition.K = partition.K_model(partition.y, partition.x, partition.T, Pi)
+                if F_t:
+                    partition.y = mol_t / F_t
+                    partition.x = mol_b / F_b if F_b else mol_b
+                    partition.K = partition.K_model(partition.y, partition.x, partition.T, Pi)
+                else:
+                    # No vapor leaves the stage (e.g., a full condenser), so 
+                    # the liquid is at its bubble point; this gives T, K, and
+                    # the composition of the vapor in equilibrium.
+                    partition._run_decoupled_KTvle(P=Pi, T_relaxation_factor=0)
             elif md:
                 if specified_variables[i] == 'F':
                     partition._run_decoupled_KTvle(P=Pi)
@@ -2918,7 +3057,7 @@ class MultiStageEquilibrium(Unit):
             N_stages, T, y, K, T1, K_T1, T2, K_T2, hV, hL, CV, CL,
         )
         Sb = Kb * V_over_L
-        full_condenser = (
+        full_condenser = bool( # Not a numpy bool, which cannot start a range without numba
             specified_variables[0] in 'BW'
             and self._specified_values[0] == 0
         )
@@ -2934,10 +3073,9 @@ class MultiStageEquilibrium(Unit):
             MW, self.specifications_by_weight,
             ihV_ref, iCV, ihL_ref, iCL, iV, iL,
         )
-        f = surrogate_residuals
-        jac = lambda logSb, *args: approx_derivative(f, logSb, args=args)
         logSb, *self._inside_info = fsolve(
-            f, np.log(Sb), fprime=jac, full_output=True, args=args,
+            surrogate_residuals, np.log(Sb), fprime=surrogate_jacobian, 
+            full_output=True, args=args,
             maxfev=self.maxiter * 10, xtol=self.relative_tolerance / 1000,
         )
         if full_condenser:
@@ -3024,8 +3162,7 @@ class MultiStageEquilibrium(Unit):
             def f(x):
                 x = x.reshape(shape)
                 self.iter += 1
-                try: self._tracked_points[self.iter] = x
-                except: pass
+                self._tracked_points.append(x.copy())
                 return self._residuals(x).flatten()
         else:
             f = lambda x: self._residuals(x.reshape(shape)).flatten()
@@ -3349,6 +3486,15 @@ class MultiStageEquilibrium(Unit):
                     xs = Fxs / Fl[:, np.newaxis]
                     ys = Fys / Fg[:, np.newaxis]
                     Bs = Fg / Fl
+                    # The phase ratio of a stage without vapor (e.g., a full 
+                    # condenser) is not representative of the stages below it;
+                    # leave it out of the interpolation.
+                    B_index = [i for i in spec_index if values[i] != 0 or variables[i] != 'B']
+                    if B_index: Bs, = MESH.interpolate_missing_variables(B_index, N_stages, Bs[B_index])
+                    # Specified phase ratios are exact (a full condenser is 0, 
+                    # not the value used above to flash it).
+                    for i in spec_index:
+                        if variables[i] == 'B': Bs[i] = values[i]
                     mask = xs == 0
                     xs_div = xs.copy()
                     xs_div[mask] = 1e-32
@@ -3853,28 +3999,47 @@ class MultiStageEquilibrium(Unit):
             legend=True,
         ):
         if solver_kwargs is None: solver_kwargs = {}
+        unit_algorithms = self.algorithms
+        unit_methods = self.methods
+        if algorithm is None:
+            pass
+        elif not isinstance(algorithm, str):
+            # The unit is run with these algorithms (as with its own)
+            self.algorithms = tuple(algorithm)
+            if method is None:
+                self.methods = [self.default_methods[i] for i in algorithm]
+            elif isinstance(method, str):
+                self.methods = len(algorithm) * (method,)
+            else:
+                self.methods = method
+            algorithm = None
+        elif algorithm not in (
+                'simultaneous correction', 'phenomena', 'Wang-Hanke', 
+                'sequential modular', 'phenomena modular', 'inside out'
+            ):
+            raise ValueError(f'invalid algorithm {algorithm!r}')
         x0 = self.hot_start() if x0 is None else x0
         self._set_point(x0)
         if self.vle_decomposition is None: self.default_vle_decomposition()
-        if iterations is None: iterations = self.maxiter
+        if iterations is None: 
+            # The unit stops by itself when it is run with its algorithms
+            iterations = inf if algorithm is None else self.maxiter
         self._convergence_analysis_mode = True
         self._timer = timer = bst.Timer(limit=timelimit)
         timer.start()
         try:
-            self._tracked_points = points = np.zeros([iterations + 1, self.N_stages, self._N_chemicals * 2 + 1])
+            self._tracked_points = points = [self._get_point()]
             self._tracked_algorithms = algorithms = []
             self._tracked_homotopy = homotopy = []
-            self._get_point(points[0])
             if algorithm is None:
                 self._run()
-                iterations = min(self.iter, iterations)
             elif algorithm == 'simultaneous correction':
                 shape = x0.shape
                 self.iter = 0
                 def f(x):
                     x = x.reshape(shape)
                     self.iter += 1
-                    points[self.iter] = x
+                    points.append(x.copy())
                     rs = self._residuals(x).flatten()
                     self._timer.measure()
                     return rs
@@ -3897,7 +4062,6 @@ class MultiStageEquilibrium(Unit):
                     except: pass
                 else:
                     raise ValueError('invalid method')
-                iterations = min(self.iter, iterations)
             else:
                 self.iter = 0
                 def f(x):
@@ -3914,7 +4078,6 @@ class MultiStageEquilibrium(Unit):
                         raise ValueError('invalid algorithm')
                     x = self._new_point(x, verbose)
                     self.iter += 1
-                    points[self.iter] = x
                     if self.internal_homotopy_continuation:
                         conversion_homotopy = self.conversion_homotopy + self.internal_conversion_homotopy_step_size
                         if conversion_homotopy < self.max_conversion_homotopy:
@@ -3970,12 +4133,15 @@ class MultiStageEquilibrium(Unit):
         except timer.TimesUpError:
             pass
         finally:
+            self.algorithms = unit_algorithms
+            self.methods = unit_methods
             self._convergence_analysis_mode = False
             self._best_result = empty = IterationResult(None, inf)
             self._iteration_record = deque(self.iteration_memory * [empty])
             self._mean_residual = inf
             
-        iterations = min(self.iter, iterations)
+        iterations = min(len(points) - 1, iterations)
+        points = np.array(points)
         corrections = np.diff(points, axis=0)
         stepsize = 1 / fillsteps
         shape = (iterations, fillsteps)
@@ -3995,18 +4161,8 @@ class MultiStageEquilibrium(Unit):
         if plot:
             fig = plt.figure()
             GG_colors = bst.utils.GG_colors.wheel()
-            if algorithms:
-                start_marks, algorithms = zip(*algorithms)
-                end_marks = [*start_marks[1:], iterations]
-                for start, end, alg, c in zip(start_marks, end_marks, algorithms, GG_colors):
-                    plt.axvline(start, color=c.RGBn, zorder=-1)
-                    plt.scatter(
-                        iteration[start:end],
-                        log_residual[start:end],
-                        color=c.RGBn,
-                        label=alg,
-                    )
-            elif homotopy:
+            if homotopy: 
+                # Only one algorithm is run with homotopy continuation
                 start_marks, homotopy = zip(*homotopy)
                 end_marks = [*start_marks[1:], iterations]
                 steps = self.homotopy_continuation_steps
@@ -4018,6 +4174,17 @@ class MultiStageEquilibrium(Unit):
                         log_residual[start:end],
                         color=c.RGBn,
                         label=f'{int(h*100)} - {min(h+step_size, 1):.0%} reaction efficiency',
+                    )
+            elif algorithms:
+                start_marks, algorithms = zip(*algorithms)
+                end_marks = [*start_marks[1:], iterations]
+                for start, end, alg, c in zip(start_marks, end_marks, algorithms, GG_colors):
+                    plt.axvline(start, color=c.RGBn, zorder=-1)
+                    plt.scatter(
+                        iteration[start:end],
+                        log_residual[start:end],
+                        color=c.RGBn,
+                        label=alg,
                     )
             else:
                 plt.scatter(

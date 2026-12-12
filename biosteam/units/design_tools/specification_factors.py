@@ -56,28 +56,28 @@ vessel_material_factors = {
 #: Material densities in lb/ft^3
 material_densities_lb_per_ft3 = {
     'Carbon steel': 490,
-    'Low-alloy steel': None,
+    'Low-alloy steel': 490,
     'Stainless steel 304': 499.4,
     'Stainless steel 316': 499.4,
     'Carpenter 20CB-3': None,
-    'Nickel-200': None,
-    'Monel-400': None,
-    'Inconel-600': None,
+    'Nickel-200': 554.7,
+    'Monel-400': 549.5,
+    'Inconel-600': 528.8,
     'Incoloy-825': None,
-    'Titanium': None
+    'Titanium': 281.7
 }
 #: Material densities in lb/in^3
 material_densities_lb_per_in3 = {
     'Carbon steel': 0.284 ,
-    'Low-alloy steel': None,
+    'Low-alloy steel': 0.284,
     'Stainless steel 304': 0.289,
     'Stainless steel 316': 0.289,
     'Carpenter 20CB-3': None,
-    'Nickel-200': None,
-    'Monel-400': None,
-    'Inconel-600': None,
+    'Nickel-200': 0.321,
+    'Monel-400': 0.318,
+    'Inconel-600': 0.306,
     'Incoloy-825': None,
-    'Titanium': None
+    'Titanium': 0.163
 }
 # %% Pumps
 
