@@ -16,6 +16,8 @@ References
     Cost Accounting and Capital Cost Estimation (Chapter 16)
 .. [2] "Design Two-Phase Separators Within the Right Limits", Chemical
     Engineering Progress Oct, 1993.
+.. [3] Sinnott, R., & Towler, G. (2020). Chemical Engineering Design (6th ed.).
+    Butterworth-Heinemann. Mechanical Design of Process Equipment (Chapter 13)
 
 """
 from numpy import log as ln, pi, exp, round
@@ -306,6 +308,7 @@ def compute_vessel_weight_and_wall_thickness(
         Da=0, # Annular diameter for jacketed vessels; assume no jacket by default
         Je=0.85, # Joint efficiency; assume carbon-steel 
         S=15000, # Vessel material stress coefficient; assume carbon-steel by default
+        M=29.5, # Modulus of elasticity [10^6 psi]; assume carbon-steel at 200 F by default
     ):
     """
     Return vessel weight and wall thickness.
@@ -328,6 +331,9 @@ def compute_vessel_weight_and_wall_thickness(
     Da: float 
         Annular diameter for jacketed vessels. Defaults to 0, which
         assumes no jacket.
+    M : float
+        Modulus of elasticity [10^6 psi]. Defaults to 29.5 for carbon steel 
+        and low-alloy steel at 200 °F.
     
     Examples
     --------
@@ -337,14 +343,11 @@ def compute_vessel_weight_and_wall_thickness(
     Notes
     -----
     Equations are given by [2]_. See source code for details.
-    
-    Warning
-    -------
-    This function is only applicable to positive internal pressures (no vacuums).
-    Vacuum pressure vessels may require stiffening rings and higher vessel thickness.
+    Vacuum vessels are also designed to withstand the external pressure
+    without stiffening rings; the shell thickness is given by [1]_ and 
+    the head thickness by [3]_.
     
     """
-    S = 15000.0     # Vessel material stress coefficient (assume carbon-steel)
     Ca = 1.0/8.0    # Corrosion Allowance in inches
     if Da:
         # The size of the entire vessel increases to the outside diameter.
@@ -375,6 +378,25 @@ def compute_vessel_weight_and_wall_thickness(
         # Dished Heads
         HWT = 0.885 * (PT * D*12.0) / (S * Je - 0.1 * PT) + Ca
         HSA = 0.842 * D ** 2
+
+    # Vacuum vessels must also withstand the external (collapsing) pressure 
+    # without stiffening rings.
+    if P < 14.7:
+        Pe = 14.7 - P # Maximum pressure difference [psi]
+        Do = D*12.0 # Assume a thin wall [in]
+        Lo = L*12.0 # [in]
+        # Shell thickness to withstand the external pressure (applicable to 
+        # tE/Do < 0.05) plus its correction [1]_.
+        tE = 1.3 * Do * (Pe * Lo / (M * 1e6 * Do)) ** 0.4
+        tEC = Lo * (0.18 * Do - 2.2) * 1e-5 - 0.19
+        SWT_vacuum = tE + tEC + Ca
+        if SWT_vacuum > SWT: SWT = SWT_vacuum
+        # Head thickness to prevent local buckling with a factor of safety of 6;
+        # the radius is half the diameter for hemispherical heads and the crown 
+        # radius (about the diameter) for dished heads [3]_.
+        Rs = 0.5 * Do if D > 15.0 else Do
+        HWT_vacuum = 4.0 * Rs * (Pe / (M * 1e6)) ** 0.5 + Ca
+        if HWT_vacuum > HWT: HWT = HWT_vacuum
 
     # Approximate the vessel wall thickness, whichever is larger
     if SWT > HWT:

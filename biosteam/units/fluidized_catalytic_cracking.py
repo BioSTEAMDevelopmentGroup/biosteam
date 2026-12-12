@@ -44,6 +44,11 @@ class FluidizedCatalyticCracking(bst.Unit):
         'riser', 'stripper', 'regenerator', 'reactor',
     )
     vessel_material: str = design_input(default='Stainless steel 316')
+    vessel_material_grade = design_input(
+        default=None,
+        doc="Grade of the vessel material, which sets the maximum allowable stress. "
+            "If None, the first grade available for the vessel material is used.",
+    )
     feed_pressure = design_input(
         'Feed pressure', 'Pa', lb=0, default=2 * 101325,
         doc="Feed pressure [Pa]. Can operate at a low pressure, but must "
@@ -237,9 +242,10 @@ class FluidizedCatalyticCracking(bst.Unit):
         self.riser_diameter = riser_diameter = (riser_volume * 4 / (pi * L2D)) ** (1 / 3)
         self.riser_length = riser_length = riser_diameter * L2D
         self.riser = bst.AuxiliaryPressureVessel(
-            self.feed_pressure, riser_diameter, riser_length,
+            self.feed_pressure, riser_diameter, riser_length, self.product.T,
             pressure_units='Pa', length_units='m', 
             orientation='Vertical', material=self.vessel_material, 
+            material_grade=self.vessel_material_grade,
         )
         
         # Reactor
@@ -248,9 +254,10 @@ class FluidizedCatalyticCracking(bst.Unit):
             4 * self.product.F_vol / self.reactor_vessel_exit_velocity / pi
         )
         self.reactor = bst.AuxiliaryPressureVessel(
-            self.feed_pressure, reactor_diameter, reactor_length,
+            self.feed_pressure, reactor_diameter, reactor_length, self.product.T,
             pressure_units='Pa', length_units='m', 
             orientation='Vertical', material=self.vessel_material, 
+            material_grade=self.vessel_material_grade,
         )
         
         # Stripper
@@ -263,9 +270,10 @@ class FluidizedCatalyticCracking(bst.Unit):
         self.stripper_diameter = stripper_diameter = (stripper_volume * 4 / (pi * L2D)) ** (1 / 3)
         self.stripper_length = stripper_length = stripper_diameter * L2D
         self.stripper = bst.AuxiliaryPressureVessel(
-            self.feed_pressure, stripper_diameter, stripper_length,
+            self.feed_pressure, stripper_diameter, stripper_length, self.product.T,
             pressure_units='Pa', length_units='m', 
             orientation='Vertical', material=self.vessel_material, 
+            material_grade=self.vessel_material_grade,
         )
         
         # Regenerator
@@ -277,9 +285,10 @@ class FluidizedCatalyticCracking(bst.Unit):
         self.regenerator_diameter = regenerator_diameter = (regenerator_volume * 4 / (pi * L2D)) ** (1 / 3)
         self.regenerator_length = regenerator_length = regenerator_diameter * L2D
         self.regenerator = bst.AuxiliaryPressureVessel(
-            self.regenerator_pressure, regenerator_diameter, regenerator_length,
+            self.regenerator_pressure, regenerator_diameter, regenerator_length, self.flue_gas.T,
             pressure_units='Pa', length_units='m', 
             orientation='Vertical', material=self.vessel_material, 
+            material_grade=self.vessel_material_grade,
         )
         
         for i in self.auxiliary_units: i._design()

@@ -76,32 +76,24 @@ def test_multi_stage_adiabatic_vle_non_condensables():
     )
     MSE.simulate()
 
-@pytest.mark.skipif(
-    not hasattr(bst, 'KineticReaction'), 
-    reason='KineticReaction is not available in biosteam'
-)
 def test_small_esterification_column():
     import biosteam as bst
     bst.settings.set_thermo(['Water', 'LacticAcid', 'MethylLactate', 'Methanol', 'SuccinicAcid'], cache=True)
     from math import exp, log
     from thermosteam.constants import R
     
-    class Esterification(bst.KineticReaction):
-        catalyst_fraction = 0.5 
-        
-        def volume(self, stream): # kg of catalyst
-            rho_cat = 770 # kg / m3
-            liquid_volume = self.liquid_volume
-            catalyst_volume = self.catalyst_fraction * liquid_volume
-            catalyst_mass = catalyst_volume * rho_cat
-            return catalyst_mass
-        
-        def rate(self, stream):
-            T = stream.T
-            kf = 2.98e4 * exp(-51300 / (R * T))
-            kr = 2.74e2 * exp(-47200 / (R * T))
-            H2O, La, LaMe, MeOH, _ = stream.mol / stream.F_mol
-            return 3600 * (kf * La * MeOH - kr * LaMe * H2O) # kmol / kg-catalyst / hr
+    def esterification_rate(stream): # kmol / hr
+        # The stream is the liquid of a stage; its source keeps the liquid holdup.
+        rho_cat = 770 # kg / m3
+        catalyst_fraction = 0.5 # By volume
+        liquid_volume = stream.source.liquid_holdup_volume # m3
+        catalyst_mass = catalyst_fraction * liquid_volume * rho_cat # kg
+        T = stream.T
+        kf = 2.98e4 * exp(-51300 / (R * T))
+        kr = 2.74e2 * exp(-47200 / (R * T))
+        H2O, La, LaMe, MeOH, _ = stream.mol / stream.F_mol
+        rate = 3600 * (kf * La * MeOH - kr * LaMe * H2O) # kmol / kg-catalyst / hr
+        return rate * catalyst_mass
     
     
     feed = bst.Stream(
@@ -128,7 +120,10 @@ def test_small_esterification_column():
         # bottoms_product_to_feed=0.0334, # Fraction of feed.
         full_condenser=True,
         stage_reactions={
-            i: Esterification('LacticAcid + Methanol -> Water + MethylLactate', reactant='LacticAcid')
+            i: bst.Reaction(
+                'LacticAcid + Methanol -> Water + MethylLactate', 
+                reactant='LacticAcid', rate=esterification_rate,
+            )
             for i in range(1, 2)
         },
         maxiter=50,
@@ -139,34 +134,24 @@ def test_small_esterification_column():
     )
     esterification.simulate()
 
-@pytest.mark.skipif(
-    not hasattr(bst, 'KineticReaction'), 
-    reason='KineticReaction is not available in biosteam'
-)
 def test_esterification_column():
     import biosteam as bst
     bst.settings.set_thermo(['Water', 'LacticAcid', 'MethylLactate', 'Methanol', 'SuccinicAcid'], cache=True)
     from math import exp, log
     from thermosteam.constants import R
     
-    class Esterification(bst.KineticReaction):
-        catalyst_fraction = 0.5 
-        
-        def volume(self, stream): # kg of catalyst
-            rho_cat = 770 # kg / m3
-            liquid_volume = self.liquid_volume
-            catalyst_volume = self.catalyst_fraction * liquid_volume
-            catalyst_mass = catalyst_volume * rho_cat
-            return catalyst_mass
-        
-        def rate(self, stream):
-            T = stream.T
-            kf = 2.98e4 * exp(-51300 / (R * T))
-            kr = 2.74e2 * exp(-47200 / (R * T))
-            H2O, La, LaMe, MeOH, _ = stream.mol / stream.F_mol
-            rate = 3600 * (kf * La * MeOH - kr * LaMe * H2O) # kmol / kg-catalyst / hr
-            print(rate)
-            return 0
+    def esterification_rate(stream): # kmol / hr
+        # The stream is the liquid of a stage; its source keeps the liquid holdup.
+        rho_cat = 770 # kg / m3
+        catalyst_fraction = 0.5 # By volume
+        liquid_volume = stream.source.liquid_holdup_volume # m3
+        catalyst_mass = catalyst_fraction * liquid_volume * rho_cat # kg
+        T = stream.T
+        kf = 2.98e4 * exp(-51300 / (R * T))
+        kr = 2.74e2 * exp(-47200 / (R * T))
+        H2O, La, LaMe, MeOH, _ = stream.mol / stream.F_mol
+        rate = 3600 * (kf * La * MeOH - kr * LaMe * H2O) # kmol / kg-catalyst / hr
+        return rate * catalyst_mass
     
     feed = bst.Stream(
         'feed',
@@ -192,7 +177,10 @@ def test_esterification_column():
         # bottoms_product_to_feed=0.0334, # Fraction of feed.
         full_condenser=True,
         stage_reactions={
-            i: Esterification('LacticAcid + Methanol -> Water + MethylLactate', reactant='LacticAcid')
+            i: bst.Reaction(
+                'LacticAcid + Methanol -> Water + MethylLactate', 
+                reactant='LacticAcid', rate=esterification_rate,
+            )
             for i in range(1, 19)
         },
         maxiter=50,
@@ -202,6 +190,7 @@ def test_esterification_column():
         algorithms=('inside out',)
     )
     esterification.simulate()
+    assert esterification.residual() < 1e-6
     
 def test_esterification_column_no_reaction():
     import biosteam as bst
@@ -475,9 +464,43 @@ def test_distillation():
     for i, j in zip(distillation.outs, flows):    
         assert_allclose(i.mol, j, rtol=5e-3, atol=1e-3)
     
+def test_distillation_algorithms():
+    # All algorithms should converge to the same solution: propane, butane, 
+    # and pentane at 10 bar with the Peng-Robinson property package, 10 stages 
+    # (partial condenser and reboiler), and a bubble-point feed on stage 5
+    bst.main_flowsheet.set_flowsheet('distillation_algorithms')
+    IDs = ['Propane', 'Butane', 'Pentane']
+    P = 10e5
+    bst.settings.set_thermo(tmo.Thermo(tmo.Chemicals(IDs, cache=False), pkg='PR'))
+    for algorithm, method in [
+            ('inside out', 'fixed-point'),
+            ('simultaneous correction', 'hybr'),
+            ('phenomena', 'fixed-point'),
+        ]:
+        feed = bst.Stream(None, Propane=30, Butane=40, Pentane=30, units='mol/s', P=P)
+        feed.vle(V=0, P=P)
+        column = bst.MultiStageEquilibrium(
+            None, ins=[feed], N_stages=10, feed_stages=[4], P=P, phases=('g', 'l'), 
+            stage_specifications={0: ('Reflux', 2.0), -1: ('Boilup', 2.0)},
+        )
+        column.algorithms = (algorithm,)
+        column.methods = (method,)
+        column.tolerance = column.relative_tolerance = 1e-9
+        column.early_termination = False
+        column.simulate()
+        top, bottom = column.outs
+        assert_allclose(top.get_flow('mol/s', IDs), [29.5117, 10.6419, 0.192807], rtol=1e-4, err_msg=algorithm)
+        assert_allclose([top.T, bottom.T], [320.809, 368.994], atol=0.01, err_msg=algorithm)
+        # Stage temperatures must increase from the condenser to the reboiler
+        T = np.array([i.outs[0].T for i in column.stages])
+        assert (np.diff(T) > 0).all(), algorithm
+    
 if __name__ == '__main__':
     test_multi_stage_adiabatic_vle()
     test_distillation()
-    # test_esterification_column()
+    test_distillation_algorithms()
+    test_small_esterification_column()
+    test_esterification_column()
+    test_esterification_column_no_reaction()
 
 
