@@ -2736,6 +2736,11 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             "preference ('Liquid-ring pump', 'Steam-jet ejector', or 'Dry-vacuum pump'). "
             "Defaults to 'Liquid-ring pump'.",
     )
+    diameter = design_input(
+        'Diameter', 'ft', lb=0, default=None,
+        doc="Enforced column diameter. If None, the diameter is estimated "
+            "from the flooding velocity.",
+    )
     
     def _init(self, 
             N_stages, feed_stages, 
@@ -2754,6 +2759,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             vlle=False,
             specifications_by_weight=False,
             LHK=None, # For estimating stage efficiency
+            homotopy_starting_point=None,
         ):
         if full_condenser: 
             if liquid_side_draws is None:
@@ -2762,7 +2768,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                 if reflux is None:
                     liquid_side_draws[0] = 1.
                 else:
-                    liquid_side_draws[0] = reflux / (1 + reflux)
+                    # The distillate is the fraction of the condensate 
+                    # that is not refluxed; reflux is L / D
+                    liquid_side_draws[0] = 1 / (1 + reflux)
             reflux = inf # Boil-up is 0
         if LHK is None and self.stage_efficiency is None:
             self.stage_efficiency = 0.6 # Cannot estimate stage efficiency without light and heavy keys
@@ -2786,7 +2794,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                       max_attempts=max_attempts,
                       maxiter=maxiter,
                       vlle=vlle,
-                      specifications_by_weight=specifications_by_weight)
+                      specifications_by_weight=specifications_by_weight,
+                      homotopy_starting_point=homotopy_starting_point)
         
         self._load_components()
         self._last_args = (
@@ -2838,6 +2847,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                 vle_decomposition=self.vle_decomposition,
                 vlle=self._vlle,
                 specifications_by_weight=self.specifications_by_weight,
+                maxiter=self.maxiter,
+                max_attempts=self.max_attempts,
+                homotopy_starting_point=self.homotopy_starting_point,
             )
             self._last_args = args
     
@@ -2928,7 +2940,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             return self.N_stages, np.ceil(self.N_stages / eff)
        
     def update_liquid_holdup(self):
-        diameter = self.estimate_diameter() 
+        diameter = self.estimate_diameter() if self.diameter is None else self.diameter
         hw = weir_height = self._tray_spacing * self.weir_height * 0.0393701 # mm to inches
         area = diameter * diameter * pi / 4
         b = 2/3
@@ -2947,7 +2959,11 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             else:
                 rho_V = vapor.rho
                 rho_L = liquid.rho
-                active_area = area * (1 - 2 * partition.downcomer_area_fraction)
+                A_dn = self._downcomer_area_fraction
+                if A_dn is None: 
+                    F_LV = design.compute_flow_parameter(liquid.F_mass, vapor.F_mass, rho_V, rho_L)
+                    A_dn = design.compute_downcomer_area_fraction(F_LV)
+                active_area = area * (1 - 2 * A_dn)
                 Ua = vapor.get_total_flow('ft3/s') / active_area
                 Ks = Ua * sqrt(rho_V / (rho_L - rho_V)) # Capacity parameter    
             Phi_e = exp(-4.257 * Ks**0.91) # Effective relative froth density 
@@ -2955,7 +2971,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             # TODO: Compute weir length for other Ad/A
             qL = liquid.get_total_flow('gal/min')
             CL = 0.362 + 0.317 * exp(-3.5 * weir_height)
-            hL = Phi_e * (hw + CL * (qL / (Lw * Phi_e)) ** b) # equivalent height of clear liquid holdup [in]
+            # Equivalent height of clear liquid holdup [in]; the froth density
+            # is distributed so that it cannot divide by zero near flooding
+            hL = Phi_e * hw + CL * (qL / Lw) ** b * Phi_e ** (1 - b)
             partition.liquid_holdup_volume = hL * area * 0.00236155 # m3 
        
     def estimate_diameter(self): # ft
@@ -2998,7 +3016,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         Design['Theoretical stages'] = N_theoretical
         Design['Actual stages'] = actual_stages = N_actual - (bool(self.condenser) + bool(self.reboiler))
         Design['Height'] = H = design.compute_tower_height(TS, actual_stages) * 3.28
-        Design['Diameter'] = Di = self.estimate_diameter()
+        Design['Diameter'] = Di = self.estimate_diameter() if self.diameter is None else self.diameter
         S, M = design.vessel_material_properties(
             self, self.vessel_material, self.vessel_material_grade, 
             max([i.T for i in self.outs]), # Hottest operating temperature
