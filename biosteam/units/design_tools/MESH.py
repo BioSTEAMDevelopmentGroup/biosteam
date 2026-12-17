@@ -51,7 +51,7 @@ def solve_block_tridiagonal_matrix(A, B, C, d):
     n = d.shape[0] - 1 # number of equations minus 1
     for i in range(n):
         inext = i + 1
-        M = np.linalg.solve(B[i], A[i])
+        M = np.linalg.solve(B[i].T, A[i].T).T # A[i] @ inv(B[i])
         B[inext] -= M @ C[i] 
         d[inext] -= M @ d[i]
         
@@ -275,50 +275,23 @@ def bottom_flow_rates(
         Flow rates of phase a with stages by row and components by column.
 
     """
-    b = 1. + stripping_factors
-    c = np.expand_dims(neg_asplit[1:], -1) * stripping_factors[1:]
+    S = stripping_factors
+    b = 1. + S
     d = feed_flows.copy()
-    a = neg_bsplit
-    return solve_tridiagonal_matrix(a, b, c, d) 
-
-@njit(cache=True)
-def liquid_compositions(
-        bulk_vapor_flow_rates,
-        bulk_liquid_flow_rates,
-        partition_coefficients, 
-        feed_flows,
-        neg_asplit,
-        neg_bsplit,
-        N_stages,
-    ):
-    """
-    Solve a-phase flow rates for a single component across equilibrium stages with side draws. 
-
-    Parameters
-    ----------
-    stripping_factors : Iterable[1d array]
-        The ratio of component flow rates in phase a (extract or vapor) over
-        the component flow rates in phase a (raffinate or liquid). 
-    feed_flows : Iterable[1d array]
-        Flow rates of all components fed across stages. Shape should be 
-        (N_stages, N_chemicals).
-    neg_asplit : 1d array
-        Negative of the fraction of phase a being sent to the next stage.
-    neg_bsplit : 1d array
-        Negative of the fraction of phase b being sent to the next stage.
-
-    Returns
-    -------
-    flow_rates_a : 2d array
-        Flow rates of phase a with stages by row and components by column.
-
-    """
-    KV = bulk_vapor_flow_rates * partition_coefficients
-    b = bulk_liquid_flow_rates + KV
-    c = np.expand_dims(neg_asplit[1:], -1) * KV[1:]
-    d = feed_flows.copy()
-    a = np.expand_dims(neg_bsplit, -1) * bulk_liquid_flow_rates
-    return solve_tridiagonal_matrix(a, b, c, d)
+    last = N_stages - 1
+    # Thomas algorithm with pivots, b = 1 + q, built without subtractions:
+    # q[i+1] = S[i+1] * (q[i] + 1 - bsplit[i] * asplit[i+1]) / (1 + q[i])
+    q = S[0]
+    for i in range(last):
+        inext = i + 1
+        d[inext] -= neg_bsplit[i] / b[i] * d[i]
+        q = S[inext] * (q + (1. - neg_bsplit[i] * neg_asplit[inext])) / b[i]
+        b[inext] = 1. + q
+    b[last] = d[last] / b[last]
+    for i in range(last - 1, -1, -1):
+        inext = i + 1
+        b[i] = (d[i] - neg_asplit[inext] * S[inext] * b[inext]) / b[i]
+    return b
 
 @njit(cache=True)
 def bottom_flows_mass_balance(

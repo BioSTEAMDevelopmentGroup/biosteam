@@ -1007,12 +1007,12 @@ class Unit:
             [i.mol for i in outs],
             -sum([i.mol for i in ins], 0)
         )
-        if hasattr(self, '_dmol'):
-            f = bst.PhasePartition.dmol_relaxation_factor
-            self._dmol = dmol = f * self._dmol + (1 - f) * new
+        if hasattr(self, '_conversion'):
+            f = bst.PhasePartition.conversion_relaxation_factor
+            self._conversion = conversion = f * self._conversion + (1 - f) * new
         else: # First iteration
-            self._dmol = dmol = new
-        self._dmol[np.abs(dmol) < 1e-9] = 0.
+            self._conversion = conversion = new
+        self._conversion[np.abs(conversion) < 1e-9] = 0.
         self._duty = self.Hnet
         Ts_new = [i.T for i in outs]
         if all([i == j for i, j in zip(Ts_new, Ts)]): # T constant
@@ -1074,11 +1074,11 @@ class Unit:
         ones = np.ones(N)
         predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
         try:
-            dmol = self._dmol
+            conversion = self._conversion
         except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
         else:
-            rhs = predetermined_flow + dmol
+            rhs = predetermined_flow + conversion
         mol_total = sum([i.mol for i in outs])
         for s in outs:
             split = s.mol / mol_total
@@ -1098,8 +1098,8 @@ class Unit:
         """
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
         if self.specified_variable == 'Q':
-            dmol = self._dmol
-            if dmol.any(): 
+            conversion = self._conversion
+            if conversion.any(): 
                 dH = self._duty + sum([i.Hf for i in self.outs]) - sum([i.Hf for i in self.ins]) 
             else:
                 dH = self._duty
@@ -1126,7 +1126,7 @@ class Unit:
         outs = self.flat_outs
         predetermined_flow = sum([i.F_mol for i in fresh_inlets])
         try:
-            dF_mol = self._dmol.sum()
+            dF_mol = self._conversion.sum()
         except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
         else:
