@@ -18,7 +18,7 @@ from . import (
 
 __all__ = ('PolishingFilter',)
 
-_ft_to_m = 0.3047 # auom('ft').conversion_factor('m')
+_ft_to_m = 0.3048 # auom('ft').conversion_factor('m')
 _ft2_to_m2 = 0.09290 # auom('ft2').conversion_factor('m2')
 _ft3_to_m3 = 0.02832 # auom('ft3').conversion_factor('m3')
 _ft3_to_gal = 7.4805 # auom('ft3').conversion_factor('gallon')
@@ -194,7 +194,7 @@ class PolishingFilter(bst.Unit):
         sludge_conc = self._sludge_conc
         insolubles = tuple(i.ID for i in self.chemicals if i.ID in default_insolubles)
         m_insolubles = waste.imass[insolubles].sum()
-        if m_insolubles/waste.F_vol <= sludge_conc:
+        if waste.F_vol > 0 and m_insolubles/waste.F_vol <= sludge_conc:
             diff = waste.ivol['Water'] - m_insolubles/sludge_conc
             waste.ivol['Water'] = m_insolubles/sludge_conc
             eff.ivol['Water'] += diff
@@ -265,7 +265,7 @@ class PolishingFilter(bst.Unit):
         # 950 is density of LDPE (930-970), [kg/m3] (not used)
         # M_LDPE_kg = 0.5 * (1-0.9) * 925 * V_m
         # M_HDPE_kg = 0.5 * (1-0.9) * 950 * V_m
-        D['Packing LDPE [m3]'] = D['Packing HDPE [m3]'] = 0.05 * V
+        D['Packing LDPE [m3]'] = D['Packing HDPE [m3]'] = 0.05 * V * _ft3_to_m3
 
         ### Degassing ###
         D['Degassing membrane'] = self.N_degasser
@@ -282,20 +282,20 @@ class PolishingFilter(bst.Unit):
 
         V, A = get_V(N), get_A(N)
         d = _A_to_d(A)
-        D = V / d # D is depth
+        D = V / A # D is depth
 
         # Check if more than one filter is needed
         while d > self.d_max:
             N += 1
             V, A = get_V(N), get_A(N)
             d = _A_to_d(A)
-            D = V / d
+            D = V / A
 
         self._OLR = ((Q/N)*self.compute_COD(inf)) / V
         V_ft3 = V / _ft3_to_m3 * N
         d_ft = d / _ft_to_m
         D_ft = D / _ft_to_m
-        self._N_filter, self._d, self._D = N, d, D_ft
+        self._N_filter, self._d, self._D = N, d_ft, D_ft
 
         # Volume of wall/slab concrete, [ft3]
         # 8/12 is wall thickness, 3 is freeboard
@@ -314,6 +314,12 @@ class PolishingFilter(bst.Unit):
         VEX = 0.5 * (Area_B+Area_T) * 10 # [ft3]
 
         return V_ft3, VWC, VSC, VEX
+
+
+    def _design_anaerobic(self):
+        raise NotImplementedError(
+            'anaerobic polishing filter design is not yet implemented'
+        )
 
 
     # def _design_anaerobic_filter(

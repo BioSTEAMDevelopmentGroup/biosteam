@@ -176,9 +176,9 @@ class FluidizedCatalyticCracking(bst.Unit):
         product_loss = flue_gas.mol.copy()
         combustion = self.chemicals.get_combustion_reactions()
         combustion.force_reaction(flue_gas)
-        O2 = -flue_gas.imass['O2']
+        O2 = -flue_gas.imol['O2']
         N2 = 0.79 / 0.21 * O2
-        air.imass['O2', 'N2'] = [O2, N2]
+        air.imol['O2', 'N2'] = [O2, N2]
         flue_gas.mol += air.mol
         F_emissions = flue_gas.F_mass
         z_CO2 = flue_gas.imass['CO2'] / F_emissions

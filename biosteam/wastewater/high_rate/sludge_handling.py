@@ -171,7 +171,8 @@ class BeltThickener(SludgeHandling):
 
     def _cost(self):
         super()._cost()
-        self.power_utility.rate += self.power_demand * self.N_thickener
+        if not self.SKIPPED:
+            self.power_utility.rate += self.power_demand * self.N_thickener
 
 
     @property

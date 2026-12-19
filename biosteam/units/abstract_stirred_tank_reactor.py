@@ -391,8 +391,9 @@ class AbstractStirredTankReactor(PressureVessel, Unit, isabstract=True):
                 else:
                     V_reactor = V_total / N
             else:
+                N = self.N
                 V_total = F_vol * self.tau / self.V_wf
-                V_reactor = V_total / self.N
+                V_reactor = V_total / N
             Design['Reactor volume'] = V_reactor
             Design['Number of reactors'] = N
         D = cylinder_diameter_from_volume(V_reactor, self.length_to_diameter)
@@ -429,6 +430,13 @@ class AbstractStirredTankReactor(PressureVessel, Unit, isabstract=True):
             hx_outlet = hx_inlet.copy()
             hx_outlet.T += (dT_hx_loop if duty > 0. else -dT_hx_loop)
             dH = hx_outlet.H - hx_inlet.H
+            if dH == 0:
+                raise RuntimeError(
+                    'stirred tank reactor has heating/cooling duty but cannot '
+                    'compute recirculation ratio (zero enthalpy change across '
+                    'heat-exchanger loop; check effluent flow rate, heat '
+                    'capacity, and dT_hx_loop)'
+                )
             recirculation_ratio = reactor_duty / dH # Recirculated flow over net product flow
             hx_inlet.scale(recirculation_ratio)
             hx_outlet.scale(recirculation_ratio)

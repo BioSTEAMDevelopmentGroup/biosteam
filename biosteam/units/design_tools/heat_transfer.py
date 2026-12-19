@@ -356,7 +356,7 @@ def compute_fallback_Fahkeri_LMTD_correction_factor(P, N_shells):
         if K <= 1:
             Ft = 1
         else:
-            Ft = (2**0.5*J)/ln(K)
+            Ft = (2**0.5/J)/ln(K)
     return Ft
 
 @njit(cache=True)
