@@ -447,26 +447,6 @@ def compute_stream_COD(stream):
     return COD
 
 
-class _EmptyParallelReaction(PRxn):
-    def __init__(self, chemicals):
-        self._chemicals = chemicals
-        self._phases = ()
-        self._basis = 'mol'
-        self._stoichiometry = []
-        self._X = np.array([], dtype=float)
-        self._rate = []
-        self._reactant_index = np.array([], dtype=int)
-
-    def __call__(self, material):
-        return None
-
-    def force_reaction(self, material, stream=None):
-        return None
-
-    def __len__(self):
-        return 0
-
-
 def get_digestion_rxns(stream, BD, X_biogas, X_growth, biomass_ID):
     biomass_MW = getattr(stream.chemicals, biomass_ID).MW
     chems = [i for i in stream.chemicals if i.ID!=biomass_ID]
@@ -510,7 +490,10 @@ def get_digestion_rxns(stream, BD, X_biogas, X_growth, biomass_ID):
     if all_rxns:
         return PRxn(all_rxns)
 
-    return _EmptyParallelReaction(stream.chemicals)
+    raise ValueError(
+        'no digestion reactions available for the given stream, '
+        'biodegradability, and conversion parameters'
+    )
 
 
 # %%
