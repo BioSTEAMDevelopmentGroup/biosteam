@@ -109,15 +109,15 @@ class MultiEffectEvaporator(Unit):
     [0] solids  
         phase: 'l', T: 333.21 K, P: 20000 Pa
         flow (kmol/hr): Water       20.5
-                        AceticAcid  0.00181
-                        Furfural    5.29e-05
+                        AceticAcid  0.00188
+                        Furfural    7.32e-05
                         HMF         0.000793
                         Glucose     0.555
     [1] liquid  
         phase: 'l', T: 352.11 K, P: 20000 Pa
         flow (kmol/hr): Water       35
-                        AceticAcid  0.00651
-                        Furfural    0.000988
+                        AceticAcid  0.00645
+                        Furfural    0.000968
     
     >>> E1.results()
     Multi-effect evaporator                                         Units                  E1
@@ -168,14 +168,14 @@ class MultiEffectEvaporator(Unit):
         phase: 'l', T: 354.91 K, P: 50892 Pa
         flow (kmol/hr): Water       50
                         AceticAcid  0.0069
-                        Furfural    0.000577
+                        Furfural    0.000579
                         HMF         0.000793
                         Glucose     0.555
     [1] liquid  
         phase: 'l', T: 361.12 K, P: 50892 Pa
         flow (kmol/hr): Water       5.55
                         AceticAcid  0.00143
-                        Furfural    0.000464
+                        Furfural    0.000462
     
     >>> E1.results()
     Multi-effect evaporator                                         Units                  E1

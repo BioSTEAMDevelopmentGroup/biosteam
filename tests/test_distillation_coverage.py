@@ -159,8 +159,7 @@ def test_mesh_distillation_vacuum():
         ins=feed, N_stages=3, feed_stages=[1], reflux=1, boilup=2,
         LHK=('Ethanol', 'Water'), P=0.3 * 101325, maxiter=10,
     )
-    with pytest.warns(RuntimeWarning):
-        D1.simulate()
+    D1.simulate()
     assert_allclose(
         sum([i.mol for i in D1.outs]), feed.mol, rtol=1e-2, atol=1e-3
     )

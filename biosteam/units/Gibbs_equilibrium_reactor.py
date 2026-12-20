@@ -143,13 +143,13 @@ class GibbsEquilibriumReactor(AbstractStirredTankReactor):
                              Residence time                     hr                     0.1
                              Length                             ft                    22.1
                              Diameter                           ft                    7.36
-                             Weight                             lb                 3.5e+04
-                             Wall thickness                     in                   0.716
-                             Jacketed diameter                  ft                    7.74
-    Purchase cost            Pressure vessel                   USD                2.21e+05
+                             Weight                             lb                2.84e+04
+                             Wall thickness                     in                   0.581
+                             Jacketed diameter                  ft                    7.73
+    Purchase cost            Pressure vessel                   USD                1.93e+05
                              Platform and ladders              USD                 1.6e+04
-    Total purchase cost                                        USD                2.37e+05
-    Installed equipment cost                                   USD                 5.7e+05
+    Total purchase cost                                        USD                2.09e+05
+    Installed equipment cost                                   USD                4.99e+05
     Utility cost                                            USD/hr                     2.2
     
     """

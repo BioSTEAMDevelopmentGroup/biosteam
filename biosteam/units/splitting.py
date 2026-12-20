@@ -424,8 +424,10 @@ class Separator(Unit):
         if self.P:
             top.P = bottom.P = self.P
         
+    def _update_nonlinearities(self): pass # Splits are constant
+    
     def _create_material_balance_equations(self, composition_sensitive):
-        fresh_inlets, process_inlets, equations = self._begin_equations(composition_sensitive)
+        fresh_inlets, process_inlets, equations = self._begin_material_equations(composition_sensitive)
         top, bottom = self.outs
         ones = np.ones(self.chemicals.size)
         minus_ones = -ones
@@ -454,17 +456,40 @@ class Separator(Unit):
         )
         return equations
     
-    def _get_energy_departure_coefficient(self, stream):
-        if self.T is not None: return
-        coeff = -stream.C
-        return (self, coeff)
+    def _create_bulk_balance_equations(self):
+        fresh_inlets, process_inlets, equations = self._begin_bulk_equations()
+        top, bottom = self.outs
+        
+        # Overall flow
+        eq_overall = {(top, 'F_mol'): 1, (bottom, 'F_mol'): 1}
+        for i in process_inlets: eq_overall[i, 'F_mol'] = -1
+        equations.append(
+            (eq_overall, sum([i.F_mol for i in fresh_inlets]))
+        )
+        
+        # Top to bottom flow at the current compositions
+        equations.append(
+            ({(top, 'F_mol'): bottom.F_mol, (bottom, 'F_mol'): -top.F_mol}, 0)
+        )
+        return equations
     
-    def _create_energy_departure_equations(self):
-        if self.T is not None: return []
-        coeff = {self: self.ins[0].C}
-        self.ins[0]._update_energy_departure_coefficient(coeff)
-        return [(coeff, self.H_in - self.H_out)]
+    def _update_energy_coefficient(self, stream, coefficients):
+        if self.T is not None: return 0
+        C = stream.C
+        coefficients[self, 'T'] = -C
+        return C * stream.T
     
-    def _update_energy_variable(self, departure):
-        for i in self.outs: i.T += departure
-    
+    def _create_energy_balance_equations(self):
+        if self.T is not None: return [] # Outlet temperatures are specified
+        fresh_inlets, process_inlets, equations = self._begin_energy_equations()
+        top, bottom = self.outs
+        C = top.C + bottom.C
+        coeff = {(self, 'T'): C,
+                 (top, 'F_mol'): top.h,
+                 (bottom, 'F_mol'): bottom.h}
+        Q = C * top.T + sum([i.H for i in fresh_inlets])
+        for i in process_inlets: 
+            coeff[i, 'F_mol'] = -i.h
+            Q -= i._update_energy_coefficient(coeff)
+        equations.append((coeff, Q))
+        return equations

@@ -1354,25 +1354,25 @@ class BinaryDistillation(Distillation, new_graphics=False):
                              Rectifier height                         ft              34.7
                              Stripper height                          ft              31.7
                              Rectifier diameter                       ft              3.93
-                             Stripper diameter                        ft              3.19
-                             Rectifier wall thickness                 in             0.312
-                             Stripper wall thickness                  in             0.312
-                             Rectifier weight                         lb             6e+03
-                             Stripper weight                          lb          4.43e+03
+                             Stripper diameter                        ft                 3
+                             Rectifier wall thickness                 in             0.438
+                             Stripper wall thickness                  in             0.438
+                             Rectifier weight                         lb          8.42e+03
+                             Stripper weight                          lb          5.82e+03
     Purchase cost            Rectifier trays                         USD           1.5e+04
-                             Stripper trays                          USD          1.25e+04
-                             Rectifier tower                         USD          4.56e+04
+                             Stripper trays                          USD          1.21e+04
+                             Rectifier tower                         USD          4.91e+04
                              Rectifier platform and ladders          USD          1.39e+04
-                             Stripper tower                          USD          3.83e+04
-                             Stripper platform and ladders           USD          1.14e+04
+                             Stripper tower                          USD          4.08e+04
+                             Stripper platform and ladders           USD          1.09e+04
                              Condenser - Floating head               USD          3.33e+04
                              Reflux drum - Pressure vessel           USD          1.02e+04
                              Reflux drum - Platform and ladders      USD          3.02e+03
                              Pump - Pump                             USD          4.37e+03
                              Pump - Motor                            USD               370
                              Reboiler - Floating head                USD          3.52e+04
-    Total purchase cost                                              USD          2.23e+05
-    Installed equipment cost                                         USD          7.74e+05
+    Total purchase cost                                              USD          2.28e+05
+    Installed equipment cost                                         USD          7.97e+05
     Utility cost                                                  USD/hr              57.4
     
     Binary distillation with full-condenser
@@ -1934,25 +1934,25 @@ class ShortcutColumn(Distillation, new_graphics=False):
                              Rectifier height                         ft              31.7
                              Stripper height                          ft              50.9
                              Rectifier diameter                       ft              4.52
-                             Stripper diameter                        ft              3.64
-                             Rectifier wall thickness                 in             0.312
-                             Stripper wall thickness                  in             0.312
-                             Rectifier weight                         lb          6.45e+03
-                             Stripper weight                          lb          7.93e+03
+                             Stripper diameter                        ft              3.28
+                             Rectifier wall thickness                 in               0.5
+                             Stripper wall thickness                  in               0.5
+                             Rectifier weight                         lb          1.03e+04
+                             Stripper weight                          lb          1.14e+04
     Purchase cost            Rectifier trays                         USD          1.52e+04
-                             Stripper trays                          USD          2.01e+04
-                             Rectifier tower                         USD          4.76e+04
+                             Stripper trays                          USD           1.9e+04
+                             Rectifier tower                         USD          5.48e+04
                              Rectifier platform and ladders          USD          1.42e+04
-                             Stripper tower                          USD          5.38e+04
-                             Stripper platform and ladders           USD          1.81e+04
+                             Stripper tower                          USD          5.78e+04
+                             Stripper platform and ladders           USD          1.69e+04
                              Condenser - Floating head               USD          4.07e+04
                              Reflux drum - Pressure vessel           USD          1.03e+04
                              Reflux drum - Platform and ladders      USD          3.02e+03
                              Pump - Pump                             USD          4.36e+03
                              Pump - Motor                            USD               381
                              Reboiler - Floating head                USD          2.59e+04
-    Total purchase cost                                              USD          2.54e+05
-    Installed equipment cost                                         USD          8.82e+05
+    Total purchase cost                                              USD          2.63e+05
+    Installed equipment cost                                         USD          9.25e+05
     Utility cost                                                  USD/hr              97.9
     
     """
@@ -2324,7 +2324,7 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
                         MTBE        0.000309
     
     >>> stripper.results()
-    Stripper                                           Units
+    Stripper                                           Units              
     Design inputs            Number of stages                            2
                              Weir height                               0.1
                              Tray spacing                 mm           450
@@ -2338,13 +2338,13 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
                              Actual stages                               4
                              Height                       ft          19.9
                              Diameter                     ft             3
-                             Wall thickness               in         0.312
-                             Weight                       lb      2.71e+03
+                             Wall thickness               in         0.438
+                             Weight                       lb       3.8e+03
     Purchase cost            Trays                       USD      5.59e+03
-                             Tower                       USD      2.91e+04
+                             Tower                       USD      3.35e+04
                              Platform and ladders        USD      7.52e+03
-    Total purchase cost                                  USD      4.23e+04
-    Installed equipment cost                             USD      1.57e+05
+    Total purchase cost                                  USD      4.66e+04
+    Installed equipment cost                             USD      1.76e+05
     Utility cost                                      USD/hr             0
     
     """
@@ -2622,7 +2622,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     0.69
     
     >>> D1.results()
-    Distillation                                                   Units
+    Distillation                                                   Units                  
     Electricity              Power                                    kW             0.574
                              Cost                                 USD/hr            0.0449
     Cooling water            Duty                                  kJ/hr         -2.98e+06
@@ -2645,10 +2645,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                              Actual stages                                               7
                              Height                                   ft              24.3
                              Diameter                                 ft              3.32
-                             Wall thickness                           in             0.312
-                             Weight                                   lb          3.63e+03
+                             Wall thickness                           in             0.438
+                             Weight                                   lb           5.1e+03
     Purchase cost            Trays                                   USD          8.11e+03
-                             Tower                                   USD          3.43e+04
+                             Tower                                   USD          3.83e+04
                              Platform and ladders                    USD          9.43e+03
                              Condenser - Floating head               USD          2.36e+04
                              Reflux drum - Pressure vessel           USD          1.29e+04
@@ -2656,8 +2656,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                              Pump - Pump                             USD          4.35e+03
                              Pump - Motor                            USD               358
                              Reboiler - Floating head                USD          2.34e+04
-    Total purchase cost                                              USD           1.2e+05
-    Installed equipment cost                                         USD          4.15e+05
+    Total purchase cost                                              USD          1.24e+05
+    Installed equipment cost                                         USD          4.33e+05
     Utility cost                                                  USD/hr                49
     
     Simulate distillation column with a full condenser, 5 stages, a 0.673 reflux ratio, 
@@ -2675,9 +2675,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     >>> D1.simulate()
     >>> distillate, liquid = D1.outs
     >>> distillate.imol['Ethanol'] / feed.imol['Ethanol']
-    0.81
+    0.94
     >>> distillate.imol['Ethanol'] / distillate.F_mol
-    0.709
+    0.682
     
     Notes
     -----
@@ -2798,10 +2798,20 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                       homotopy_starting_point=homotopy_starting_point)
         
         self._load_components()
-        self._last_args = (
-            self.N_stages, self.feed_stages, self.vapor_side_draws, 
-            self.liquid_side_draws, self.use_cache, *self._ins, 
-            self.partition_data, self.P, self.stage_specifications,
+        self._last_args = self._stage_arguments()
+    
+    def _stage_arguments(self):
+        # Values of the arguments that define the stages; copies are made
+        # so that changes in place (e.g., through the reflux setter) are 
+        # noticed at setup.
+        return (
+            self.N_stages, tuple(self.feed_stages), 
+            tuple(self.vapor_side_draws.items()), 
+            tuple(self.liquid_side_draws.items()), 
+            self.use_cache, *self._ins, 
+            id(self.partition_data), 
+            tuple(np.atleast_1d(self.P).tolist()), 
+            tuple(self.stage_specifications.items()),
         )
         
     @property
@@ -2828,10 +2838,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     
     def _setup(self):
         super()._setup()
-        args = (self.N_stages, self.feed_stages, self.vapor_side_draws, 
-                self.liquid_side_draws, self.use_cache, *self._ins, 
-                self.partition_data, self.P, self.stage_specifications)
-        if args is not self._last_args:
+        args = self._stage_arguments()
+        if args != self._last_args:
             MultiStageEquilibrium._init(
                 self, N_stages=self.N_stages,
                 feed_stages=self.feed_stages,
@@ -2985,6 +2993,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         for i in self.stages:
             vapor, liquid = i.partition.outs
             if liquid.isempty() or vapor.isempty(): continue
+            if vapor.phase != 'g': continue # Total condenser; not a tray
             rho_L = liquid.rho
             V = vapor.F_mass
             V_vol = vapor.get_total_flow('m^3/s')

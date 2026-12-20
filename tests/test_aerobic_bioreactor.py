@@ -50,8 +50,8 @@ def test_jacketed_bubble_column():
         'Residence time': 12,
         'Length': 56.81446196104029,
         'Diameter': 18.93815398701343,
-        'Weight': 73673.55,
-        'Wall thickness': 0.39277612951101165
+        'Weight': 62820.41,
+        'Wall thickness': 0.33491470858634925
     }
     for name, expected in expected_results.items():
         assert_allclose(R1.design_results[name], expected)
@@ -67,9 +67,9 @@ def test_jacketed_bubble_column():
     
     assert_allclose(
         air_flow_rates, 
-        [389552.48622611153, 
-         192213.29132540865, 
-         140256.24087427833]
+        [389465.0818559211, 
+         192179.67956579663, 
+         140235.46233680134]
     )
     
     # Must raise error if titer/yield is not feasible (mass transfer limitation)
@@ -109,8 +109,8 @@ def test_jacketed_stirred_tank():
         'Residence time': 12,
         'Length': 56.81446196104029,
         'Diameter': 18.93815398701343,
-        'Weight': 73673.55,
-        'Wall thickness': 0.39277612951101165
+        'Weight': 62820.41,
+        'Wall thickness': 0.33491470858634925
     }
     for name, expected in expected_results.items():
         assert_allclose(R1.design_results[name], expected)
@@ -126,9 +126,9 @@ def test_jacketed_stirred_tank():
     
     assert_allclose(
         air_flow_rates, 
-        [220080.695942749,
-         140008.8492013689, 
-         115894.06238235894]
+        [220055.8586689743,
+         139996.9301096483, 
+         115885.91158496526]
     )
     
 

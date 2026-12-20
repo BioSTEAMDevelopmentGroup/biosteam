@@ -374,6 +374,9 @@ def test_convergence_model_options():
     with bst.System('convergence_model_options') as system:
         M1 = bst.Mixer('M1', [feed, recycle])
         S1 = bst.Splitter('S1', M1-0, ['product', recycle], split=0.5)
+    # Responses are only kept if the recycle is the same before and after
+    # the sensitivity analysis, whichever way the system converges
+    system.set_tolerance(mol=1e-6, rmol=1e-6)
     model = bst.Model(system)
 
     @model.parameter(bounds=(5, 15), coupled=True)

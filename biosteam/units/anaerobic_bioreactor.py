@@ -173,15 +173,15 @@ class AnaerobicBioreactor(AbstractStirredTankReactor):
                              Residence time                     hr                    8
                              Length                             ft                 80.2
                              Diameter                           ft                 26.7
-                             Weight                             lb             3.35e+05
-                             Wall thickness                     in                0.508
+                             Weight                             lb             3.63e+05
+                             Wall thickness                     in                 0.55
                              Jacketed diameter                  ft                 27.1
-    Purchase cost            Pressure vessel                   USD             1.11e+06
+    Purchase cost            Pressure vessel                   USD             1.18e+06
                              Platform and ladders              USD             1.03e+05
                              Agitator - Agitator               USD             1.83e+04
-    Total purchase cost                                        USD             1.23e+06
-    Installed equipment cost                                   USD             2.91e+06
-    Utility cost                                            USD/hr                 70.5
+    Total purchase cost                                        USD             1.31e+06
+    Installed equipment cost                                   USD             3.09e+06
+    Utility cost                                            USD/hr                 70.6
     
     """
     _N_ins = 1
