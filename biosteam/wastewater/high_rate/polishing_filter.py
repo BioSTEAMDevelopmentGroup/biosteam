@@ -398,8 +398,12 @@ class PolishingFilter(bst.Unit):
         C['Pump building'] = building if self.include_pump_building_cost else 0.
         C['Pump excavation'] = VEX/27*0.3 if self.include_excavation_cost else 0.
 
+        # 0.007 (0.7%) is for miscellaneous costs. Note: the prior Shoener et al.
+        # MATLAB script used 1+0.007/100 (0.007%), likely a typo for 0.7% (1+0.007);
+        # retained as 1+0.007 here to match AnMBR:
+        # https://github.com/QSD-Group/AnMBR/blob/5241d302db41795a08988d4e7eb93d39bd4d9d67/Codes_Data/A_B_script.m#L612
         F_BM['Pumps'] = F_BM['Pump building'] = F_BM['Pump excavation'] = \
-            1.18 * (1+0.007) # 0.007 is for  miscellaneous costs
+            1.18 * (1+0.007)
         lifetime['Pumps'] = 15
 
         # Degassing membrane

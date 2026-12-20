@@ -108,7 +108,11 @@ class AnMBR(bst.Unit):
     _N_outs = 4 # biogas, effluent, waste sludge, air (optional)
 
     # Equipment-related parameters
-    F_BM_pumps = 1.18 * (1+0.007) # 0.007 is for  miscellaneous costs
+    # 0.007 (0.7%) is for miscellaneous costs. Note: the prior Shoener et al.
+    # MATLAB script used 1+0.007/100 (0.007%), likely a typo for 0.7% (1+0.007);
+    # retained as 1+0.007 here to match PolishingFilter:
+    # https://github.com/QSD-Group/AnMBR/blob/5241d302db41795a08988d4e7eb93d39bd4d9d67/Codes_Data/A_B_script.m#L612
+    F_BM_pumps = 1.18 * (1+0.007)
     _F_BM_default = {
         'Membrane': 1 + 0.15, # assume 15% for replacement labor
         'Pumps': F_BM_pumps,
