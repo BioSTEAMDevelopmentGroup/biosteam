@@ -889,15 +889,15 @@ class HXprocess(HX):
                              Outlet phase 1                                                       l
                              Pressure drop 0                          Pa                          0
                              Pressure drop 1                          Pa                          0
-    Design results           Area                                   ft^2                        369
+    Design results           Area                                   ft^2                        402
                              Overall heat transfer coefficient  kW/m^2/K                        0.5
                              Log-mean temperature difference           K                       11.4
-                             Fouling correction factor                                            1
+                             Fouling correction factor                                        0.917
                              Operating pressure                      psi                       14.7
                              Total tube length                        ft                         20
-    Purchase cost            Floating head                           USD                   2.23e+04
-    Total purchase cost                                              USD                   2.23e+04
-    Installed equipment cost                                         USD                   7.16e+04
+    Purchase cost            Floating head                           USD                   2.27e+04
+    Total purchase cost                                              USD                   2.27e+04
+    Installed equipment cost                                         USD                   7.28e+04
     Utility cost                                                  USD/hr                          0
     >>> hx.results()
     Heat exchanger                                                 Units                         hx
@@ -909,15 +909,15 @@ class HXprocess(HX):
                              Outlet phase 1                                                       l
                              Pressure drop 0                          Pa                          0
                              Pressure drop 1                          Pa                          0
-    Design results           Area                                   ft^2                        369
+    Design results           Area                                   ft^2                        402
                              Overall heat transfer coefficient  kW/m^2/K                        0.5
                              Log-mean temperature difference           K                       11.4
-                             Fouling correction factor                                            1
+                             Fouling correction factor                                        0.917
                              Operating pressure                      psi                       14.7
                              Total tube length                        ft                         20
-    Purchase cost            Floating head                           USD                   2.23e+04
-    Total purchase cost                                              USD                   2.23e+04
-    Installed equipment cost                                         USD                   7.16e+04
+    Purchase cost            Floating head                           USD                   2.27e+04
+    Total purchase cost                                              USD                   2.27e+04
+    Installed equipment cost                                         USD                   7.28e+04
     Utility cost                                                  USD/hr                          0
 
     """
