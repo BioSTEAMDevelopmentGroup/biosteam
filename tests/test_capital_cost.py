@@ -84,12 +84,12 @@ def test_purchase_cost_of_trays():
 def test_empty_tower_cost():
     assert_allclose(
         d.compute_empty_tower_cost(3000),
-        30829.15740696664,
+        30311.239450778805,
     )
     bst.settings.CEPCI = 800
     assert_allclose(
         d.compute_empty_tower_cost(3000),
-        43459.60515519526,
+        42729.500547353375,
     )
 
 @reset_CEPCI

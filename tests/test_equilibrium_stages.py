@@ -489,8 +489,8 @@ def test_distillation_algorithms():
         column.early_termination = False
         column.simulate()
         top, bottom = column.outs
-        assert_allclose(top.get_flow('mol/s', IDs), [29.5117, 10.6419, 0.192807], rtol=1e-4, err_msg=algorithm)
-        assert_allclose([top.T, bottom.T], [320.809, 368.994], atol=0.01, err_msg=algorithm)
+        assert_allclose(top.get_flow('mol/s', IDs), [29.5115, 10.6267, 0.192267], rtol=1e-4, err_msg=algorithm)
+        assert_allclose([top.T, bottom.T], [320.790, 368.989], atol=0.01, err_msg=algorithm)
         # Stage temperatures must increase from the condenser to the reboiler
         T = np.array([i.outs[0].T for i in column.stages])
         assert (np.diff(T) > 0).all(), algorithm

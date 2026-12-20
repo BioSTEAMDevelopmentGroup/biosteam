@@ -100,7 +100,7 @@ class PressureVessel:
         rho_M = material_densities_lb_per_ft3[self._vessel_material]
         S, M = vessel_material_properties(
             self, self._vessel_material, self.vessel_material_grade, 
-            max([i.T for i in self.outs]), # Hottest operating temperature
+            max([i.T for i in self.outs if i]), # Hottest operating temperature
         )
         VW, VWT = design.compute_vessel_weight_and_wall_thickness(
             pressure, diameter, length, rho_M, annular_diameter, S=S, M=M
@@ -122,7 +122,7 @@ class PressureVessel:
         rho_M = material_densities_lb_per_ft3[self._vessel_material]
         S, M = vessel_material_properties(
             self, self._vessel_material, self.vessel_material_grade, 
-            max([i.T for i in self.outs]), # Hottest operating temperature
+            max([i.T for i in self.outs if i]), # Hottest operating temperature
         )
         VW, VWT = design.compute_vessel_weight_and_wall_thickness(
             pressure, diameter, length, rho_M, annular_diameter, S=S, M=M

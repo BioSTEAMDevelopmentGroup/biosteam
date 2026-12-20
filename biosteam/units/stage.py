@@ -1081,7 +1081,7 @@ class SinglePhaseStage(Unit):
     def _update_energy_coefficient(self, stream, coefficients):
         if self.specified_variable == 'Q':
             C = stream.C
-            coefficients[stream, 'T'] = -C
+            coefficients[self, 'T'] = -C
             return C * stream.T
         return 0
     
@@ -1177,6 +1177,8 @@ class SinglePhaseStage(Unit):
 class ReactivePhaseStage(bst.Unit): # Does not include VLE
     _N_outs = _N_ins = 1
     _ins_size_is_fixed = False
+    conversion_homotopy = 1. # Fraction of the reaction rate in phenomena-based iterations of a system; the rest is the hot start conversion.
+    hot_start_conversion = 0. # Conversion in the sequential run of a system.
     
     @property
     def equation_node_names(self): 
@@ -1190,12 +1192,12 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
         self.specify_variables(T, P, Q)
         self.reaction = reaction
         self.phase = phase
+        self.conversion = SparseVector.from_size(self.chemicals.size)
         
     def specify_variables(self, T=None, P=None, Q=None):
         if T is not None:
             self.specified_variable = 'T'
             for i in self.outs: i.T = T
-            for i in self.partition.outs: i.T = T
         elif Q is not None:
             self.specified_variable = 'Q'
         else:
@@ -1241,7 +1243,7 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
     def _update_energy_coefficient(self, stream, coefficients):
         if self.specified_variable == 'Q':
             C = stream.C
-            coefficients[stream, 'T'] = -C
+            coefficients[self, 'T'] = -C
             return C * stream.T
         return 0
     
@@ -1259,7 +1261,7 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
             C = outlet.C
             coeff = {(self, 'T'): C,
                      (outlet, 'F_mol'): outlet.h + outlet.hf}
-            Q = self.Q + C * self.T + sum([i.H + i.Hf for i in fresh_inlets])
+            Q = self.Q + C * outlet.T + sum([i.H + i.Hf for i in fresh_inlets])
             for i in process_inlets: 
                 coeff[i, 'F_mol'] = -i.h - i.hf
                 Q -= i._update_energy_coefficient(coeff)
@@ -1270,7 +1272,8 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
     def _update_nonlinearities(self):
         f = PhasePartition.conversion_relaxation_factor
         old = self.conversion
-        new = self.reaction.conversion(self.ins[0])
+        h = self.conversion_homotopy
+        new = h * self.reaction.conversion(self.ins[0]) + (1. - h) * self.hot_start_conversion
         self.conversion[:] = f * old + (1 - f) * new
     
     def initialize_reaction_phenomenode(self):
@@ -1304,7 +1307,7 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
     @property
     def R_node(self):
         if hasattr(self, '_R_node'): return self._R_node
-        self._R_node = var = VariableNode(f"{self.node_tag}.R", lambda: self.conversion)
+        self._R_node = var = VariableNode(f"{self.node_tag}.R", lambda: np.array(self.conversion, float))
         return var 
     
     @property
@@ -1839,10 +1842,11 @@ class StageEquilibrium(Unit):
     def _create_energy_balance_equations(self):
         if self.specified_variable != 'Q': return []
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
-        Q = self.Q + sum([i.H for i in fresh_inlets])
-        if self.reaction:
+        if self.reaction: # Enthalpies include the heat of formation
+            Q = self.Q + sum([i.H + i.Hf for i in fresh_inlets])
             coeff = {(i, 'F_mol'): i.h + i.hf for i in self.outs}
         else:
+            Q = self.Q + sum([i.H for i in fresh_inlets])
             coeff = {(i, 'F_mol'): i.h for i in self.outs}
         if self.phases == ('L', 'l'):
             coeff[self, 'T'] = C = sum([i.C for i in self.outs])
@@ -1885,25 +1889,41 @@ class StageEquilibrium(Unit):
             )
         if self.specified_variable != 'Q' or self.phases == ('L', 'l'):
             eq_outs = {}
-            # self._update_auxiliaries()
-            # partition = self.partition
-            # top, bottom = self.partition.outs
-            # IDs = partition.IDs
-            # B = top.imol[IDs].sum() / bottom.imol[IDs].sum()
+            # The phase ratio is by chemicals in equilibrium; chemicals 
+            # that are not in equilibrium stay in their phase
+            partition = self.partition
+            IDs = partition.IDs
             B = self.B
+            top_flow = partition.outs[0].F_mol
+            bottom_flow = partition.outs[1].F_mol
+            if IDs:
+                top_equilibrium = partition.outs[0].imol[IDs].sum()
+                bottom_equilibrium = partition.outs[1].imol[IDs].sum()
+                equilibrium = top_equilibrium + bottom_equilibrium
+                top_flow -= top_equilibrium
+                bottom_flow -= bottom_equilibrium
+                if B == inf:
+                    top_flow += equilibrium
+                elif equilibrium:
+                    top_flow += B * equilibrium / (1 + B)
+                    bottom_flow += equilibrium / (1 + B)
+                else: # Without flow, only the ratio is known
+                    top_flow += B
+                    bottom_flow += 1
+            # Top to bottom flow: top * bottom_flow = bottom * top_flow
             if top_split == 1:
                 if bottom_split == 1:
-                    eq_outs[top_side_draw, 'F_mol'] = -1
-                    eq_outs[bottom_side_draw, 'F_mol'] = B
+                    eq_outs[top_side_draw, 'F_mol'] = -bottom_flow
+                    eq_outs[bottom_side_draw, 'F_mol'] = top_flow
                 else:
-                    eq_outs[top_side_draw, 'F_mol'] = bottom_split - 1
-                    eq_outs[bottom, 'F_mol'] = B
+                    eq_outs[top_side_draw, 'F_mol'] = (bottom_split - 1) * bottom_flow
+                    eq_outs[bottom, 'F_mol'] = top_flow
             elif bottom_split == 1:
-                eq_outs[top, 'F_mol'] = -1
-                eq_outs[bottom_side_draw, 'F_mol'] = B * (1 - top_split) 
+                eq_outs[top, 'F_mol'] = -bottom_flow
+                eq_outs[bottom_side_draw, 'F_mol'] = top_flow * (1 - top_split) 
             else:
-                eq_outs[top, 'F_mol'] = bottom_split - 1 
-                eq_outs[bottom, 'F_mol'] = B * (1 - top_split) 
+                eq_outs[top, 'F_mol'] = (bottom_split - 1) * bottom_flow
+                eq_outs[bottom, 'F_mol'] = top_flow * (1 - top_split) 
             equations.append(
                 (eq_outs, 0)
             )
@@ -1943,8 +1963,7 @@ class StageEquilibrium(Unit):
         chemicals = self.chemicals
         pIDs = partition.IDs
         IDs = chemicals.IDs
-        if pIDs != IDs and pIDs:
-            partition.IDs = IDs
+        if pIDs != IDs:
             S = np.ones(chemicals.size)
             index = [IDs.index(i) for i in pIDs]
             for i, j in zip(index, self.S): S[i] = j
@@ -2120,10 +2139,10 @@ class StageEquilibrium(Unit):
             phenomenode = 'vle_phenomenode'
         else: # Assume LLE
             phenomenode = 'lle_phenomenode'
-        return (
-            *balances,
-            phenomenode,
-        )
+        if self.reaction:
+            return (*balances, phenomenode, 'reaction_phenomenode')
+        else:
+            return (*balances, phenomenode)
     
     @property
     def phenomenode(self):
@@ -2131,8 +2150,15 @@ class StageEquilibrium(Unit):
     
     def initialize_overall_material_balance_node(self):
         self.overall_material_balance_node.set_equations(
-            inputs=[j for i in self.ins if (j:=i.F_node)],
+            inputs=[*[i.F_node for i in self.ins], self.R_node],
             outputs=[i.F_node for i in self.outs],
+        )
+    
+    def initialize_reaction_phenomenode(self):
+        # Reaction rates depend on the liquid and its temperature
+        self.reaction_phenomenode.set_equations(
+            inputs=[self.T_node, *[i.F_node for i in self.outs if i.phase == 'l']],
+            outputs=[self.R_node],
         )
     
     def initialize_separation_material_balance_node(self):
@@ -2167,8 +2193,8 @@ class StageEquilibrium(Unit):
     def initialize_energy_balance_node(self):
         self.energy_balance_node.set_equations(
             inputs=(
-                self.T_node, 
-                *[i.T_node for i in (*self.ins, *self.outs)],
+                self.T_node, # Outlets are at the temperature of the stage
+                *[i.T_node for i in self.ins],
                 *[i.F_node for i in (*self.ins, *self.outs)],
                 *[j for i in self.ins if (j:=i.E_node)]
             ),
@@ -2184,9 +2210,18 @@ class StageEquilibrium(Unit):
         elif  (partition_data and 'K' in partition_data):
             var = None
         else:
-            var = VariableNode(f"{self.node_tag}.K", lambda: self.K)
+            var = VariableNode(f"{self.node_tag}.K", lambda: self._by_chemical(self.K))
         self._K_node = var
         return var
+    
+    def _by_chemical(self, values):
+        # Tracked arrays cover all chemicals, not only those in the stage
+        chemicals = self.chemicals
+        values = np.array(values, float)
+        if values.size == chemicals.size: return values
+        array = np.zeros(chemicals.size)
+        array[chemicals.indices(self.partition.IDs)] = values
+        return array
     
     @property
     def T_node(self):
@@ -2197,6 +2232,16 @@ class StageEquilibrium(Unit):
             var = VariableNode(f"{self.node_tag}.T", lambda: self.T)
         self._T_node = var
         return var 
+    
+    @property
+    def R_node(self):
+        if hasattr(self, '_R_node'): return self._R_node
+        if self.reaction:
+            var = VariableNode(f"{self.node_tag}.R", lambda: self._by_chemical(self.partition.conversion))
+        else:
+            var = None
+        self._R_node = var
+        return var
     
     @property
     def Phi_node(self):
@@ -2220,6 +2265,8 @@ class PhasePartition(Unit):
     _N_ins = 1
     _N_outs = 2
     strict_infeasibility_check = False
+    conversion_homotopy = 1. # Fraction of the reaction rate in phenomena-based iterations of a system; the rest is the hot start conversion.
+    hot_start_conversion = 0. # Conversion in the sequential run of a system.
     conversion_relaxation_factor = 0.6
     S_relaxation_factor = 0
     B_relaxation_factor = 0
@@ -2304,36 +2351,33 @@ class PhasePartition(Unit):
         IDs_last = self.IDs
         IDs = tuple(IDs)
         if IDs_last and IDs_last != IDs:
-            if len(IDs_last) > len(IDs):
+            if all([i in IDs_last for i in IDs]):
+                # Chemicals without flow keep their last values
                 index = [IDs_last.index(i) for i in IDs]
                 for name, array in kwargs.items():
+                    f = getattr(self, name + '_relaxation_factor', 0.)
                     last = getattr(self, name)
-                    fname = name + '_relaxation_factor'
-                    if hasattr(self, fname):
-                        f = getattr(self, fname)
-                        g = 1. - f 
-                        for i, j in enumerate(index):
-                            last[j] = g * array[i] + f * last[j]
+                    if last is None or len(last) != len(IDs_last):
+                        setattr(self, name, np.asarray(array)) # No last values for these chemicals
                     else:
-                        for i, j in enumerate(index):
-                            last[j] = array[i]
+                        last[index] = (1. - f) * array + f * last[index] if f else array
             else:
-                self.IDs = IDs
-                index = [IDs.index(i) for i in IDs_last]
+                # New chemicals take their new values and, if any chemical 
+                # is left without flow, it keeps its last value
+                if all([i in IDs for i in IDs_last]): 
+                    IDs_all = IDs
+                else:
+                    IDs_all = tuple([i for i in self.chemicals.IDs if i in IDs_last or i in IDs])
                 for name, array in kwargs.items():
+                    f = getattr(self, name + '_relaxation_factor', 0.)
                     last = getattr(self, name)
-                    new = array.copy()
-                    setattr(self, name, new)
-                    for i, j in enumerate(index): new[i] = last[j]
-                    fname = name + '_relaxation_factor'
-                    if hasattr(self, fname):
-                        f = getattr(self, fname)
-                        g = 1. - f 
-                        for i, j in enumerate(index):
-                            new[j] = g * array[i] + f * new[j]
-                    else:
-                        for i, j in enumerate(index):
-                            new[j] = array[i]
+                    last = {} if last is None else dict(zip(IDs_last, last))
+                    new = dict(zip(IDs, array))
+                    setattr(self, name, np.array([
+                        ((1. - f) * new[i] + f * last[i] if f and i in last else new[i]) if i in new else last[i]
+                        for i in IDs_all
+                    ]))
+                self.IDs = IDs_all
         else:
             for i, j in kwargs.items(): setattr(self, i, j)
             self.IDs = IDs
@@ -2366,7 +2410,7 @@ class PhasePartition(Unit):
         else:
             y = np.ones(y.size) / y.size
         if P is None: P = self.P
-        self.fgas = F_gas.unweighted(y, T, P)
+        self.fgas = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
     
     def _run_decoupled_Kfgas(self, P=None):
         top, bottom = self.outs
@@ -2391,19 +2435,21 @@ class PhasePartition(Unit):
                 y /= y_sum
             else:
                 y = np.ones(y.size) / y.size
-            self.fgas = fgas = F_gas.unweighted(y, T, P)
+            fgas = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
         fliq = F_liq.unweighted(x, T, P)
         K = fliq / fgas 
         y = K * x
         y /= y.sum()
-        fgas = F_gas.unweighted(y, T, P)
+        fgas = F_gas.unweighted(y, T, P) * np.ones(y.size)
         K = fliq / fgas
         good = (x != 0) | (y != 0)
         if not good.all():
             index, = np.where(good)
             IDs = [IDs[i] for i in index]
-            fgas = [fgas[i] for i in index]
-            K = [K[i] for i in index]
+            fgas = fgas[index]
+            K = K[index]
+            x = x[index]
+            y = y[index]
         self._set_arrays(IDs, fgas=fgas, K=K, x=x, y=y)
     
     def _run_decoupled_Kgamma(self, P=None): # Psuedo-equilibrium
@@ -2444,28 +2490,36 @@ class PhasePartition(Unit):
         self._set_arrays(IDs, gamma_y=gamma_y, K=K)
         
     def _run_decoupled_B(self, stacklevel=1): # Flash Rashford-Rice
+        if self.feed.isempty(): return # Nothing to split
         ms = self.feed.copy()
         ms.phases = self.phases
         top, bottom = ms
         data = self.partition_data
-        try:
-            if data and 'K' in data:
-                phi = sep.partition(
-                    ms, top, bottom, self.IDs, data['K'], 0.5, 
-                    data.get('extract_chemicals') or data.get('top_chemicals'),
-                    data.get('raffinate_chemicals') or data.get('bottom_chemicals'),
-                    self.strict_infeasibility_check, stacklevel+1
-                )
+        if data and 'K' in data:
+            # A solution of the stage may leave partition coefficients that 
+            # differ slightly from those specified
+            self.K = K = data['K']
+            phi = sep.partition(
+                ms, top, bottom, self.IDs, K, 0.5, 
+                data.get('extract_chemicals') or data.get('top_chemicals'),
+                data.get('raffinate_chemicals') or data.get('bottom_chemicals'),
+                self.strict_infeasibility_check, stacklevel+1
+            )
+            if 0 < phi < 1: self.B = phi / (1 - phi)
+        else:
+            phi = sep.partition(
+                ms, top, bottom, self.IDs, self.K, 0.5, 
+                None, None, self.strict_infeasibility_check,
+                stacklevel+1
+            )
+            if 0 < phi < 1: 
+                self.B = phi / (1 - phi)
             else:
-                phi = sep.partition(
-                    ms, top, bottom, self.IDs, self.K, 0.5, 
-                    None, None, self.strict_infeasibility_check,
-                    stacklevel+1
-                )
-        except: 
-            return
-        if phi <= 0 or phi >= 1: return
-        self.B = phi / (1 - phi)
+                # Pseudo-equilibrium partition coefficients are only valid 
+                # near a tie line; without a phase split, they stay at the
+                # trivial solution (K = 1) and the phase ratio is never 
+                # updated again. Solve the equilibrium to recover both.
+                self._run_lle(update=False)
         # TODO: set S using relaxation factor and use different separation factors for lle and vle
     
     def _run_decoupled_KTvle(self, P=None, 
@@ -2507,9 +2561,10 @@ class PhasePartition(Unit):
         top, bottom = self.outs
         f = self.conversion_relaxation_factor if relaxation_factor is None else relaxation_factor
         old = self.conversion
-        new = self.reaction.conversion(bottom)
         index = self.chemicals.indices(self.IDs)
-        self.conversion[:] = f * old + (1 - f) * new[index]
+        h = self.conversion_homotopy
+        new = h * self.reaction.conversion(bottom)[index] + (1. - h) * self.hot_start_conversion
+        self.conversion[:] = f * old + (1 - f) * new
     
     def _run_lle(self, P=None, update=True, top_chemical=None):
         if top_chemical is None: top_chemical = self.top_chemical
@@ -2823,10 +2878,10 @@ class MultiStageEquilibrium(Unit):
     iteration_memory = 10 # Length of recorded iterations.
     preconditioning_tolerance = 1e-3
     preconditioning_relative_tolerance = 1e-3
-    homotopy_continuation_steps = 15
-    internal_homotopy_continuation = False # Whether to also step the homotopy parameter within each homotopy step.
+    homotopy_continuation_steps = 15 # Number of steps in homotopy continuation at the first step length.
+    homotopy_schedule = 'geometric' # Schedule of the fraction of the reaction rate in homotopy continuation (see flexsolve.homotopy_schedules).
+    homotopy_adaptation = 'rejection' # Adaptation of the step length in homotopy continuation (see flexsolve.homotopy_adaptations).
     _inside_conversion_homotopy = None # Homotopy parameter of the last inner loop with composition-dependent conversions.
-    internal_homotopy_continuation_steps = 8
     homotopy_starting_point_default = 0.001 # Fraction of the reaction rate at the start of homotopy continuation.
     inside_vle_decomposition = 'sum rates'
     inside_maxiter = 100
@@ -3101,6 +3156,8 @@ class MultiStageEquilibrium(Unit):
                 if last_stage:
                     last_stage.add_feed(new_stage-0)
                 last_stage = new_stage
+            if len(self.ins) > len(feed_stages):
+                raise ValueError('a feed stage must be given for each inlet')
             for feed, stage in zip(self.ins, feed_stages):
                 stages[stage].add_feed(self.auxlet(feed))  
             #: dict[int, tuple(str, float)] Specifications for VLE by stage
@@ -3289,7 +3346,9 @@ class MultiStageEquilibrium(Unit):
     
     def _update_nonlinearities(self):
         if self._has_vle:
-            for i in self.stages: i._update_nonlinearities()
+            for i in self.stages: i._update_equilibrium_variables()
+            # Reaction rates may depend on the liquid holdup
+            if self.stage_reactions: self.update_reaction_flows()
         elif self._has_lle:
             pass
             # self.update_pseudo_lle()
@@ -3398,34 +3457,16 @@ class MultiStageEquilibrium(Unit):
                         try:
                             x = solve(x, algorithm, solver, maxiter)
                         except:
-                            if self._best_result.x is not None: x = self._best_result.x # Otherwise, fall back on the last point
-                            self._mean_residual = inf
-                            self._iteration_record[0] = IterationResult(None, inf)
-                            self._best_result = IterationResult(x, inf)
+                            # Homotopy continuation starts over without the last solution
+                            self.use_cache = False
+                            try: x = self.hot_start()
+                            finally: self.use_cache = True
                         else:
                             break
-                    steps = self.homotopy_continuation_steps
-                    # Geometric schedule; every step scales the reaction rate by the same factor
-                    schedule = np.geomspace(self.homotopy_starting_point, 1, steps)
-                    self._inside_conversion_homotopy = None
-                    internal_steps = self.internal_homotopy_continuation_steps
-                    for i in range(steps):
-                        self.conversion_homotopy = schedule[i]
-                        self.max_conversion_homotopy = schedule[min(i + 1, steps - 1)]
-                        self.internal_conversion_homotopy_step_size = (
-                            (self.max_conversion_homotopy - self.conversion_homotopy) / (internal_steps - 1)
-                        )
-                        if analysis_mode:
-                            self._tracked_homotopy.append(
-                                (self.iter + 1, self.conversion_homotopy)
-                            )
-                        try:
-                            x = solve(x, algorithm, solver, maxiter)
-                        except:
-                            if self._best_result.x is not None: x = self._best_result.x # Otherwise, fall back on the last point
-                        self._mean_residual = inf
-                        self._iteration_record[0] = IterationResult(None, inf)
-                        self._best_result = IterationResult(x, inf)
+                    x = self._homotopy_continuation(
+                        x, solver, (algorithm,), 
+                        maxiter=maxiter, xtol=xtol, rtol=rtol, **options
+                    )
                     break # TODO: Do not allow multiple algorithms if homotopy is used
                 else:
                     try:
@@ -3444,6 +3485,41 @@ class MultiStageEquilibrium(Unit):
         if optimize_result: x = self._simultaneous_correction(x, 'hybr')
         if getattr(self, 'flag', False): breakpoint()
         self._set_point(x)
+    
+    def _homotopy_continuation(self, x, solver, args, **options):
+        """
+        Return the solution at the full reaction rate by following the 
+        solutions from a fraction of the reaction rate. The arguments 
+        to iterate (after the variables) start with the algorithm.
+        
+        """
+        algorithm = args[0]
+        empty = IterationResult(None, inf)
+        self._inside_conversion_homotopy = None
+        last = None # Fraction of the reaction rate and conversions at the last solution
+        def corrector(f, x, args, **options):
+            nonlocal last
+            self.conversion_homotopy = homotopy = args[0]
+            self._mean_residual = inf
+            self._iteration_record[0] = empty
+            self._best_result = IterationResult(x, inf)
+            # The last step may have been rejected
+            if last: self._inside_conversion_homotopy, self._conversion[:] = last
+            if self._convergence_analysis_mode:
+                self._tracked_homotopy.append((self.iter + 1, homotopy))
+            solver(f, self._iteration_variables(x, algorithm), args=args, **options)
+            last = (homotopy, self._conversion.copy())
+            return self._iteration_record[0].x
+        
+        return flx.homotopy_continuation(
+            lambda x, homotopy, *args: self._iter(x, *args), 
+            x, corrector, args,
+            start=self.homotopy_starting_point, 
+            steps=self.homotopy_continuation_steps,
+            schedule=self.homotopy_schedule,
+            adaptation=self.homotopy_adaptation,
+            **options
+        )
     
     def _new_point(self, x1=None, verbose=False):
         record = self._iteration_record
@@ -3502,10 +3578,6 @@ class MultiStageEquilibrium(Unit):
             x1 = self._new_point(verbose=verbose)
         else:
             raise RuntimeError(f'invalid algorithm {algorithm!r}')
-        if self.internal_homotopy_continuation:
-            conversion_homotopy = self.conversion_homotopy + self.internal_conversion_homotopy_step_size
-            if conversion_homotopy < self.max_conversion_homotopy:
-                self.conversion_homotopy = conversion_homotopy
         return x1
     
     # %% Inside-out simulation
@@ -4248,7 +4320,7 @@ class MultiStageEquilibrium(Unit):
                             j.T = T
                             j.P = P
                         partition.K = K
-                        partition.fgas = P * y
+                        partition.fgas = np.full(y.size, P)
                         partition.P = P
                         partition.y = y
                         partition.x = x
@@ -4262,11 +4334,15 @@ class MultiStageEquilibrium(Unit):
                     reactions = self.stage_reactions
                     if reactions:
                         conversions = []
+                        # Without the last solution, the liquid holdup is that of a new column
+                        for partition in partitions:
+                            for s in partition.outs: s.empty()
                         self.update_liquid_holdup() # Reaction rates may depend on it
                     for i in spec_index:
                         partition = partitions[i]
                         var = variables[i]
                         val = values[i]
+                        if var == 'W': var = 'B' # The ratio by weight is a guess of the molar ratio
                         if var == 'F':
                             var = 'B'
                             val = (1 - val) / val
@@ -4332,7 +4408,7 @@ class MultiStageEquilibrium(Unit):
                     xs_div[mask] = 1e-32
                     Ks = ys / xs_div
                     Ks[mask] = 1e9
-                    fgas = Ps[:, np.newaxis] * ys
+                    fgas = Ps[:, np.newaxis] * np.ones(ys.shape)
                     for i, stage in enumerate(stages): 
                         partition = stage.partition
                         partition.T = T = Ts[i]
@@ -4875,36 +4951,17 @@ class MultiStageEquilibrium(Unit):
                 if self.homotopy_continuation:
                     xtol = self.tolerance
                     rtol = self.relative_tolerance
-                    x = self._iteration_variables(x0, algorithm)
-                    steps = self.homotopy_continuation_steps
-                    # Geometric schedule; every step scales the reaction rate by the same factor
-                    schedule = np.geomspace(self.homotopy_starting_point, 1, steps)
-                    self._inside_conversion_homotopy = None
-                    internal_steps = self.internal_homotopy_continuation_steps
-                    for i in range(steps):
-                        self.conversion_homotopy = schedule[i]
-                        self.max_conversion_homotopy = schedule[min(i + 1, steps - 1)]
-                        self.internal_conversion_homotopy_step_size = (
-                            (self.max_conversion_homotopy - self.conversion_homotopy) / (internal_steps - 1)
+                    try: 
+                        self._homotopy_continuation(
+                            x0, solver, args,
+                            maxiter=int(maxiter / self.homotopy_continuation_steps), 
+                            xtol=xtol, rtol=rtol, 
+                            checkconvergence=False, 
+                            checkiter=False,
+                            **solver_kwargs
                         )
-                        homotopy.append(
-                            (self.iter + 1, self.conversion_homotopy)
-                        )
-                        try: 
-                            x = solver(
-                                f, x, maxiter=int(maxiter / steps), xtol=xtol, rtol=rtol, 
-                                checkconvergence=False, 
-                                checkiter=False,
-                                args=args,
-                                **solver_kwargs
-                            )
-                        except:
-                            # Without a best result, fall back on the last variables
-                            if self._best_result.x is not None: x = self._iteration_variables(self._best_result.x, algorithm)
-                        self._mean_residual = inf
-                        self._best_result = IterationResult(self._iteration_record[0].x, inf)
-                        self._iteration_record[0] = IterationResult(None, inf)
-                        if self.conversion_homotopy == 1: break
+                    except RuntimeError: 
+                        pass # Points are tracked up to the last step
                 else:
                     try:
                         x = solver(
@@ -4952,15 +5009,13 @@ class MultiStageEquilibrium(Unit):
                 # Only one algorithm is run with homotopy continuation
                 start_marks, homotopy = zip(*homotopy)
                 end_marks = [*start_marks[1:], iterations]
-                steps = self.homotopy_continuation_steps
-                step_size = 1 / (steps - 1)
                 for start, end, h, c in zip(start_marks, end_marks, homotopy, GG_colors):
                     plt.axvline(start, color=c.RGBn, zorder=-1)
                     plt.scatter(
                         iteration[start:end],
                         log_residual[start:end],
                         color=c.RGBn,
-                        label=f'{int(h*100)} - {min(h+step_size, 1):.0%} reaction efficiency',
+                        label=f'{h:.3g} of reaction rate',
                     )
             elif algorithms:
                 start_marks, algorithms = zip(*algorithms)

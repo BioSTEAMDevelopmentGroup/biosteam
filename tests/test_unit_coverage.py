@@ -425,7 +425,7 @@ def test_phenomena_oriented_methods():
     H = bst.HXutility('H', feed, T=320)
     H.run()
     H._recycle_system = None
-    H._dmol = np.zeros(2)
+    H._conversion = np.zeros(2)
     mol_error, T_error = H._simulation_error()
     assert mol_error < 1e-6 and T_error < 1e-6
     H.specified_variable = 'Q'
@@ -447,7 +447,7 @@ def test_phenomena_oriented_methods():
     H._duty = H.Hnet
     eqs = H._create_energy_balance_equations()
     assert len(eqs) == 1
-    H._dmol = np.ones(2)
+    H._conversion = np.ones(2)
     eqs = H._create_energy_balance_equations()
     assert len(eqs) == 1
     H.specified_variable = 'T'
