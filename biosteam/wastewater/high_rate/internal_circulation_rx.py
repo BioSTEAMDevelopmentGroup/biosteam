@@ -203,7 +203,7 @@ class InternalCirculationRx(bst.MixTank):
         eff.imass['WWTsludge'] = Xe*self.Qe
         waste.imass['WWTsludge'] = Xw*self.Qw
         diff = sum(i.imol['WWTsludge'] for i in self.outs) - inf.imol['WWTsludge']
-        if diff > 0:
+        if diff > 0 and inf.imol['WWTsludge'] > 0:
             decay_rxn = self.decay_rxn
             decay_rxn._X = min(1., diff / inf.imol['WWTsludge'])
 
@@ -264,8 +264,9 @@ class InternalCirculationRx(bst.MixTank):
 
         if len(solutions) == 0 :
             raise bst.DesignError('No feasible design found for the given parameters.')
-
-        elif len(solutions) >1: # find more than one solution
+        elif len(solutions) == 1:
+            return solutions[0]
+        else: # find more than one solution
             Xbs = [i[1] for i in solutions]
             index = Xbs.index(min(Xbs)) # choose the one with lowest effluent biomass
             return solutions[index]
@@ -352,7 +353,9 @@ class InternalCirculationRx(bst.MixTank):
                     raise ValueError('`biodegradability` should be within [0, 1], '
                                      f'the input value for chemical "{k}" is '
                                      'outside the range.')
-            self._biodegradability = dict.fromkeys(self.chemicals.IDs, i).update(i)
+            bd = dict.fromkeys(self.chemicals.IDs, 0.)
+            bd.update(i)
+            self._biodegradability = bd
         self._refresh_rxns()
 
     @property

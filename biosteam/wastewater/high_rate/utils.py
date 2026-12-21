@@ -67,7 +67,8 @@ def create_combustion_chemicals():
     for chem in chems:
         if chem.ID != 'P4O10': chem.at_state('g')
         else: chem.at_state('s')
-    chems.append([Chemical('Ash', phase='s', phase_ref='s', search_db=False, MW=1.)])
+    chems.append(Chemical('Ash', phase='s', phase_ref='s', search_db=False, MW=1.))
+    for chem in chems: chem.default()
     return chems
 
 
@@ -76,28 +77,21 @@ def get_combustion_energy(stream, combustion_eff=0.8):
     Estimate the amount of energy generated from combustion of incoming streams.
     """
     chems = stream.chemicals
-    to_add = []
-    
-    for ID in combustion_IDs:
-        if not hasattr(chems, ID): to_add.append(ID)
+    to_add = [ID for ID in combustion_IDs if ID not in chems]
     if to_add:
         combustion_chems = create_combustion_chemicals()
-        for ID in to_add:
-            to_add.append(combustion_chems.pop(ID))
-        new_chems = Chemicals(to_add)
+        new_chems = Chemicals([*chems, *(combustion_chems[ID] for ID in to_add)])
         new_chems.compile()
-        settings.set_thermo(new_chems)
-        new_stream = Stream()
+        new_stream = Stream(None, thermo=Thermo(new_chems))
+        new_stream.copy_thermal_condition(stream)
         new_stream.imass[chems.IDs] = stream.imass[chems.IDs]
     else:
-        new_chems = chems
         new_stream = stream
     rxns = new_stream.chemicals.get_combustion_reactions()
     reacted = new_stream.copy()
     rxns.force_reaction(reacted.mol)
     reacted.imol['O2'] = 0
     H_net = new_stream.H + new_stream.HHV - reacted.H
-    settings.set_thermo(chems)
     return H_net
 
 
@@ -212,6 +206,7 @@ def cost_pump(unit):
     for GPM in (GPMI, GPMR):
         if GPM == 0:
             N = 0
+            GPMi = 0.
         else:
             N = 1 # number of buildings
             GPMi = GPM
@@ -219,7 +214,7 @@ def cost_pump(unit):
                 N += 1
                 GPMi = GPM / N
 
-        PBA = N * (0.0284*GPM+640) # pump building area, [ft]
+        PBA = N * (0.0284*GPMi+640) # pump building area, [ft2]
         building += 90 * PBA
 
     return pumps, building
@@ -269,7 +264,7 @@ def create_missing_wwt_chemicals(chemicals):
             new_chemicals.append(chemical)
         return missing
 
-    add_chemical('CH4', phase='g', Hf=-10963*_cal2joule)
+    add_chemical('CH4', phase='g', Hf=-74600) # J/mol, gas phase (NIST)
     add_chemical('NH3', phase='g', Hf=-10963*_cal2joule)
     add_chemical('H2S', phase='g', Hf=-4927*_cal2joule)
     add_chemical('SO2', phase='g')
@@ -455,12 +450,12 @@ def compute_stream_COD(stream):
 def get_digestion_rxns(stream, BD, X_biogas, X_growth, biomass_ID):
     biomass_MW = getattr(stream.chemicals, biomass_ID).MW
     chems = [i for i in stream.chemicals if i.ID!=biomass_ID]
-    BD = 1. if not BD else BD
-    if isinstance(BD, float):
+    BD = 1. if BD is None else BD
+    if isinstance(BD, (int, float)):
         BD = dict.fromkeys([i.ID for i in chems], BD)
 
     if X_biogas+X_growth > 1:
-        raise ValueError('Sum of `X_biogas`/`X_decomp` and `X_biogas` is '
+        raise ValueError('Sum of `X_biogas`/`X_decomp` and `X_growth` is '
                          f'{X_biogas+X_growth}, larger than 100%.')
 
     biogas_rxns = []
@@ -491,10 +486,14 @@ def get_digestion_rxns(stream, BD, X_biogas, X_growth, biomass_ID):
 
             growth_rxns.append(growth_rxn)
 
-    if len(biogas_rxns)+len(growth_rxns)>1:
-        return PRxn(biogas_rxns+growth_rxns)
+    all_rxns = biogas_rxns + growth_rxns
+    if all_rxns:
+        return PRxn(all_rxns)
 
-    return []
+    raise ValueError(
+        'no digestion reactions available for the given stream, '
+        'biodegradability, and conversion parameters'
+    )
 
 
 # %%
@@ -646,8 +645,14 @@ def add_CFs(stream_registry, unit_registry, stream_CF_dct):
             key, factor = (key_factor[0], 1.) if len(key_factor) == 1 else key_factor
 
             stream.characterization_factors['GWP'] = GWP_CFs[key]*factor
-    bst.PowerUtility.set_CF('GWP', *GWP_CFs['Electricity'])
+    if 'Electricity' in GWP_CFs:
+        bst.PowerUtility.set_CF('GWP', *GWP_CFs['Electricity'])
     if has_steam:
+        if 'Steam' not in GWP_CFs:
+            raise KeyError(
+                "GWP_CFs['Steam'] must be provided to assign a GWP "
+                "characterization factor to the 'steam' stream"
+            )
         steam = stream_registry.search('steam')
         MJ = steam.H / 1e3 # enthalpy in kJ/hr
         steam.characterization_factors['GWP'] = MJ/steam.F_mass * GWP_CFs['Steam'] 

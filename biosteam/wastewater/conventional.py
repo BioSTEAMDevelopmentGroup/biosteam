@@ -299,12 +299,12 @@ class AerobicDigestion(bst.Unit):
         water.copy_like(waste)
         water.mol[:] += caustic.mol
         self.reactions.force_reaction(water)
-        O2 = -water.imass['O2']
-        N2 = 0.78 / 0.22 * O2
+        O2 = -water.imol['O2']
+        N2 = 0.79 / 0.21 * O2
         air.empty()
-        air.imass['O2', 'N2'] += [1.2 * O2, 1.2 * N2]
-        water.imass['O2'] += 1.2 * O2
-        water.imass['N2'] += 1.2 * N2
+        air.imol['O2', 'N2'] += [1.2 * O2, 1.2 * N2]
+        water.imol['O2'] += 1.2 * O2
+        water.imol['N2'] += 1.2 * N2
         vent.copy_flow(water, ('CO2', 'O2', 'N2'))
         water_index = self.chemicals.index('7732-18-5')
         vent.mol[water_index] = water.mol[water_index] * self.evaporation
