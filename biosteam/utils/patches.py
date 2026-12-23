@@ -117,7 +117,7 @@ class TwoColorArrow: # pragma: no cover
         elif pos=='top':
             y0 += height
         else:
-            ValueError('invalid pos in ArrowPatch object')
+            raise ValueError('invalid pos in ArrowPatch object')
         leftpatch = patches.Arrow(x0, y0, width/2, 0,
                                   **self.left)
         rightpatch = patches.Arrow(x0+width/2, y0, width/2, 0,

@@ -105,7 +105,11 @@ class Configuration:
                  'composition_sensitive_stages',
                  '_has_dynamic_coefficients',
                  'material_relaxation_factor',
-                 'energy_relaxation_factor')
+                 'energy_relaxation_factor',
+                 'material_errors',
+                 'material_flows',
+                 'material_containers',
+                 'reactive_chemicals')
     
     def __init__(self, path, stages, streams, stream_ref, connections, 
                  aggregated, material_relaxation_factor, energy_relaxation_factor):
@@ -119,6 +123,11 @@ class Configuration:
         self.composition_sensitive_stages =  [i for i in stages if getattr(i, 'composition_sensitive', False) or isinstance(i, Stream)]
         self.material_relaxation_factor = material_relaxation_factor
         self.energy_relaxation_factor = energy_relaxation_factor
+        reactions = [j for i in stages if (j:=getattr(getattr(i, 'partition', i), 'reaction', None))]
+        self.reactive_chemicals = np.any([
+            (np.atleast_2d(np.array(i.stoichiometry, float)) != 0).any(axis=0)
+            for i in reactions
+        ], axis=0) if reactions else None
     
     def get_composition_sensitive_flows(self):
         streams = []
@@ -256,40 +265,30 @@ class Configuration:
             A, objs = dictionaries2array(A)
             if np.isnan(A).any(): raise RuntimeError('invalid number encountered')
             b = np.array(b)
+            containers, old_values = get_material_values(objs)
+            if not composition_sensitive:
+                # Largest residual of the material balance and largest flow 
+                # of each chemical, before the flows are updated
+                self.material_errors = abs(np.einsum('ijk,ki->ji', A, old_values) - b).max(axis=0)
+                self.material_flows = old_values.max(axis=0)
+                self.material_containers = containers
             values = np.array([solve(A[i], b[:, i]) for i in range(b.shape[1])]).T
             if np.isnan(values).any(): raise RuntimeError('invalid number encountered')
             if relaxation_factor is not None:
-                containers, old_values = get_material_values(objs)
                 values = relaxation_factor * old_values + (1 - relaxation_factor) * values
             masks = values < -1e-6
             if masks.any():
-                if relaxation_factor is None:
-                    containers, old_values = get_material_values(objs)
-                new_values = values[masks] 
-                denominator = (old_values[masks] - new_values)
-                denominator[denominator == 0] = 1
-                weights = -new_values / denominator
-                relaxation_factor = weights.max()
-                values = relaxation_factor * old_values + (1 - relaxation_factor) * values
-                values[values < 0] = 0
-                for mol, value in zip(containers, values): # update material flows
-                    mol[:] = value
-            else:
-                values[values < 0] = 0
-                if full_output:
-                    containers = []
-                    for obj, value in zip(objs, values): # update material flows
-                        indexer, phase = obj
-                        index = indexer._phase_indexer(phase)
-                        mol = indexer.data.rows[index]
-                        containers.append(mol)
-                        mol[:] = value
-                else:
-                    for obj, value in zip(objs, values): # update material flows
-                        indexer, phase = obj
-                        index = indexer._phase_indexer(phase)
-                        mol = indexer.data.rows[index]
-                        mol[:] = value
+                # Each chemical steps back from its new flows just enough 
+                # for none of its flows to be negative. Chemicals in reactions
+                # step back together to follow the stoichiometry.
+                weights = np.zeros(values.shape)
+                weights[masks] = -values[masks] / (old_values[masks] - values[masks])
+                relaxation_factors = weights.max(axis=0)
+                reactive = self.reactive_chemicals
+                if reactive is not None: relaxation_factors[reactive] = relaxation_factors[reactive].max()
+                values = relaxation_factors * old_values + (1 - relaxation_factors) * values
+            values[values < 0] = 0
+            for mol, value in zip(containers, values): mol[:] = value
         for stage in stages: 
             if hasattr(stage, '_update_auxiliaries'): stage._update_auxiliaries()
         if full_output:
@@ -314,17 +313,20 @@ class Configuration:
         A, objs = dictionaries2array(A)
         values = solve(A, np.array(b).T).T
         if np.isnan(values).any(): raise RuntimeError('invalid number encountered')
+        f = self.energy_relaxation_factor
         for (obj, var), value in zip(objs, values):
             if var == 'F_mol':
                 indexer, phase = obj
                 index = indexer._phase_indexer(phase)
                 mol = indexer.data.rows[index]
+                total = mol.sum()
+                if f: value = f * total + (1 - f) * value
                 if value == 0:
                     mol[:] = 0
-                else:
-                    total = mol.sum()
-                    if total != 0: mol[:] *= value / total
+                elif total != 0: 
+                    mol[:] *= value / total
             else:
+                if f: value = f * obj.outs[0].T + (1 - f) * value
                 obj._update_variable(var, value)
         for stage in stages:
             if hasattr(stage, '_reset_bulk_variable'): stage._reset_bulk_variable()
@@ -941,6 +943,15 @@ class System:
     #: Whether to raise a RuntimeError when system doesn't converge
     strict_convergence: bool = True
 
+    #: [int] Number of steps in homotopy continuation, which phenomena-based
+    #: systems with reactions fall back on when they cannot converge. 
+    #: Reaction flows go from those of a sequential run to the reaction rates.
+    homotopy_continuation_steps: int = 15
+    
+    #: [str] Schedule of the fraction of the reaction rate in homotopy
+    #: continuation (see flexsolve.homotopy_schedules).
+    homotopy_schedule: str = 'quadratic'
+
     #: [float|None] Wall-clock limit (seconds) for a single dynamic integration.
     #: A stiff solve on a corrupted/singular state can otherwise reduce its step
     #: indefinitely and effectively hang; exceeding this raises a RuntimeError so
@@ -1385,6 +1396,9 @@ class System:
     @ignore_docking_warnings
     def _load_configuration(self):
         for i in self._connections: i.reconnect()
+        self._load_recycle_systems()
+        
+    def _load_recycle_systems(self):
         if self.recycle:
             for i in self.units: 
                 i._system = i._recycle_system = self
@@ -1451,9 +1465,15 @@ class System:
         for i in ('_subsystems', '_units', '_unit_path', '_cost_units',
                   '_surface_streams', '_streams', '_feeds', '_products'):
             if hasattr(self, i): delattr(self, i)
+        self._delete_stage_cache()
         self._path_cache.clear()
         self._temporary_connections_log.clear()
         self._prioritized_units.clear()
+
+    def _delete_stage_cache(self):
+        for i in ('_stages', '_aggregated_stages', 
+                  '_stage_configuration', '_aggregated_stage_configuration'):
+            if hasattr(self, i): delattr(self, i)
 
     def copy(self, ID=None):
         """Copy system."""
@@ -1675,7 +1695,8 @@ class System:
             if unit is other:
                 if (self._recycle or self.N_runs): 
                     self._path = path[index:] + path[:index]
-                    self.method = 'fixed-point'
+                    # Phenomena-based systems iterate on all variables with any method
+                    if self.algorithm != 'Phenomena based': self.method = 'fixed-point'
                 del self._unit_path
                 return
             elif isa(other, System) and unit in other.unit_path:
@@ -2532,6 +2553,14 @@ class System:
             (T_error < self.temperature_tolerance
              or rT_error < self.relative_temperature_tolerance)
         )
+        if not not_converged and self.algorithm == 'Phenomena based':
+            # The flows must also satisfy the material balance of each chemical
+            conf = self.stage_configuration(aggregated=False)
+            errors = conf.material_errors
+            not_converged = not (
+                (errors < self.molar_tolerance)
+                | (errors < self.relative_molar_tolerance * conf.material_flows)
+            ).all()
         if not_converged:
             if (self._iter >= self.maxiter
                 or (self.maxtime and self.timer.elapsed_time > self.maxtime)): 
@@ -2633,6 +2662,9 @@ class System:
                 prioritized_units.add(u)
         # Facilities need to be registered with units within the system
         if not self._has_parent: self._set_facilities(self._facilities)
+        # Unit operations may create new stages at setup
+        for i in (self, *self.subsystems): i._delete_stage_cache()
+        self._load_recycle_systems()
                 
     def _setup(self, update_configuration=False, units=None, load_configuration=True):
         """Setup each element of the system."""
@@ -2712,6 +2744,7 @@ class System:
         and reaction phenomena and iteratively solve them."""
         path = self.unit_path
         flag = self.tracking_flag
+        for unit in path: unit._update_phenomena_specifications()
         with self.stage_configuration(aggregated=False) as conf:
             try:
                 conf.solve_nonlinearities()
@@ -2723,9 +2756,11 @@ class System:
             except (NotImplementedError, UnboundLocalError, KeyError) as error:
                 raise error
             except Exception as e:
-                print('FAILED!')
-                print(e)
-                print('-------')
+                warn(
+                    f'phenomena-based iteration failed ({type(e).__name__}: {e}); '
+                     'running unit operations sequentially instead',
+                    RuntimeWarning, stacklevel=2
+                )
                 for i in path: 
                     i.run()
                     if flag: self._collect_variables(i.ID)
@@ -2748,9 +2783,11 @@ class System:
             except (NotImplementedError, UnboundLocalError, KeyError) as error:
                 raise error
             except Exception as e:
-                print('-------')
-                print('FAILED!')
-                print(e)
+                warn(
+                    f'phenomena-modular iteration failed ({type(e).__name__}: {e}); '
+                     'running remaining unit operations sequentially instead',
+                    RuntimeWarning, stacklevel=2
+                )
                 for i in path[n+1:]: 
                     i.run()
                     if flag: self._collect_variables(i.ID)
@@ -3138,13 +3175,79 @@ class System:
         solver, conditional, kwargs = self.available_methods[self._method]
         data = self._get_recycle_data()
         f = self._iter_run_conditional if conditional else self._iter_run
-        try: solver(f, data, **kwargs)
-        except (IndexError, ValueError) as error:
-            data = self._get_recycle_data()
+        if not (conditional and self.algorithm == 'Phenomena based'):
             try: solver(f, data, **kwargs)
+            except (IndexError, ValueError) as error:
+                data = self._get_recycle_data()
+                try: solver(f, data, **kwargs)
+                except Converged: pass
+                except: raise error
             except Converged: pass
-            except: raise error
-        except Converged: pass
+            return
+        
+        # After a sequential run, phenomena-based systems iterate on the 
+        # material flows and temperatures of all streams and on the 
+        # conversions of all reactions
+        reactive_stages = [
+            j for i in self.stages
+            if isinstance(j:=getattr(i, 'partition', i), (bst.PhasePartition, bst.ReactivePhaseStage))
+            and j.reaction
+        ]
+        initial_data = data.copy()
+        data, not_converged = f(data)
+        if not not_converged: return
+        conf = self.stage_configuration(aggregated=False)
+        streams = conf.streams
+        N_flows = sum([i.size for i in conf.material_containers])
+        N_conversions = sum([len(i.conversion) for i in reactive_stages])
+        def get_variables():
+            return np.hstack([
+                SparseArray.from_rows(conf.material_containers).to_array().ravel(),
+                [i.T for i in streams],
+                *[np.array(i.conversion, float) for i in reactive_stages],
+            ])
+        
+        def iterate(x):
+            index = 0
+            for i in conf.material_containers:
+                i[:] = x[index:(index:=index + i.size)]
+            for i in streams:
+                i.T = x[index]
+                index += 1
+            for i in reactive_stages:
+                i.conversion[:] = x[index:(index:=index + len(i.conversion))]
+            data, not_converged = f(self._get_recycle_data())
+            return get_variables(), not_converged
+        
+        if 'lb' in kwargs: 
+            # Flows and temperatures are not negative, but conversions of reactants are
+            lb = np.zeros(N_flows + len(streams) + N_conversions)
+            if N_conversions: lb[-N_conversions:] = -np.inf
+            kwargs = {**kwargs, 'lb': lb}
+        try: 
+            solver(iterate, get_variables(), **kwargs)
+        except Exception:
+            if not reactive_stages: raise
+            # Reaction flows are brought in gradually from those of a sequential run
+            self._iter = 0
+            f(initial_data)
+            for i in reactive_stages: i.hot_start_conversion = i.conversion.copy()
+            def iterate_at_homotopy(x, homotopy):
+                if reactive_stages[0].conversion_homotopy != homotopy:
+                    for i in reactive_stages: i.conversion_homotopy = homotopy
+                    self._iter = 1 # Each step has its own iterations
+                return iterate(x)
+            
+            steps = self.homotopy_continuation_steps
+            try:
+                flx.conditional_homotopy_continuation(
+                    iterate_at_homotopy, get_variables(), solver, steps=steps, 
+                    schedule=self.homotopy_schedule,
+                    maxstep=1. / (steps - 1), # Longer steps may be accepted without being solved
+                    **kwargs
+                )
+            finally:
+                for i in reactive_stages: i.conversion_homotopy = 1.
 
     def get_recycle_data(self):
         """
@@ -3429,8 +3532,14 @@ class System:
             method = self._mock_run_phenomena_modular
         else:
             raise RuntimeError(f'unknown algorithm {algorithm!r}')
-        variable_errors = {i: 100 for i in self.variable_nodes}
-        while sum(variable_errors.values()): method(variable_errors, convergence_rate)
+        # Variables that no equation solves for (e.g., the temperature of a 
+        # product stream) have no error to reduce
+        solved = set([j for i in self.equation_nodes for j in i.tracked_outputs])
+        variable_errors = {i: (100 if i in solved else 0) for i in self.variable_nodes}
+        last = None
+        while (total:=sum(variable_errors.values())) and total != last: 
+            method(variable_errors, convergence_rate)
+            last = total
         
     def _mock_run_phenomena(self, variable_errors, convergence_rate):
         for i in ('phenomenode', 'energy', 'material'):
@@ -4635,6 +4744,7 @@ class System:
             described_units: Optional[Iterable[Stream]]=None,
             main_product: Optional[Stream]=None,
             machine_readable: Optional[bool]=False,
+            monetary_units: Optional[tuple[str, float]]=None,
             **stream_properties
         ):
         """
@@ -4655,6 +4765,7 @@ class System:
             * 'Stream table': Material flow rates and thermal conditions of all streams.
             * 'Utilities': Utility requirements and costs for each unit operation.
             * 'Design requirements': Detailed design results for each unit operation.
+            * 'Equipment scale-up': Exponential scaling factors of equipment purchase costs.
             * 'Reactions': Stoichiometric reactions modeled in the system.
             * 'Water mass balance': Mass balance of water including input, output, and reacted streams.
             * 'CAPEX': Capital expenditures accounting.
@@ -4677,6 +4788,9 @@ class System:
             an index.md file (summary and description of all files), a
             flowsheet.txt file (ASCII diagram), and a CSV file for each
             table. Defaults to False.
+        monetary_units :
+            Name of currency and its exchange rate per USD (e.g., ('SGD', 1.3))
+            to report all monetary results in. Defaults to USD.
         **stream_properties : str
             Additional stream properties and units as key-value pairs (e.g. T='degC', flow='gpm', H='kW', etc..)
 
@@ -4706,6 +4820,7 @@ class System:
                 'Stream table',
                 'Utilities',
                 'Design requirements',
+                'Equipment scale-up',
                 'Reactions',
                 'Water mass balance',
             }
@@ -4731,15 +4846,19 @@ class System:
             stream_products = ()
         tables = self._report_tables(
             sheets, stage, allocation_method, products, stream_products,
-            described_units, main_product, stream_properties,
+            described_units, main_product, monetary_units, stream_properties,
         )
         if machine_readable:
             tea = self.TEA
             heat_utilities = self.heat_utilities
             power_utility = self.power_utility
+            if monetary_units is None:
+                currency, exchange_rate = 'USD', 1
+            else:
+                currency, exchange_rate = monetary_units
             summary = [
-                ('purchase_cost', lambda: self.purchase_cost, 'USD'),
-                ('installed_equipment_cost', lambda: self.installed_equipment_cost, 'USD'),
+                ('purchase_cost', lambda: self.purchase_cost * exchange_rate, currency),
+                ('installed_equipment_cost', lambda: self.installed_equipment_cost * exchange_rate, currency),
                 ('heating_duty', lambda: sum([i.duty for i in heat_utilities if i.flow * i.duty > 0]), 'kJ/hr'),
                 ('cooling_duty', lambda: -sum([i.duty for i in heat_utilities if i.flow * i.duty < 0]), 'kJ/hr'),
                 ('electricity_consumption', lambda: power_utility.consumption, 'kW'),
@@ -4748,9 +4867,9 @@ class System:
             if self.operating_hours: # Yearly values
                 summary.extend([
                     ('operating_hours', lambda: self.operating_hours, 'hr/yr'),
-                    ('sales', lambda: self.sales, 'USD/yr'),
-                    ('material_cost', lambda: self.material_cost, 'USD/yr'),
-                    ('utility_cost', lambda: self.utility_cost, 'USD/yr'),
+                    ('sales', lambda: self.sales * exchange_rate, f'{currency}/yr'),
+                    ('material_cost', lambda: self.material_cost * exchange_rate, f'{currency}/yr'),
+                    ('utility_cost', lambda: self.utility_cost * exchange_rate, f'{currency}/yr'),
                     ('yearly_heating_duty', self.get_heating_duty, 'kJ/yr'),
                     ('yearly_cooling_duty', self.get_cooling_duty, 'kJ/yr'),
                     ('yearly_electricity_consumption', self.get_electricity_consumption, 'kWh/yr'),
@@ -4758,10 +4877,10 @@ class System:
                 ])
             if tea is not None:
                 summary.extend([
-                    ('TCI', lambda: tea.TCI, 'USD'),
-                    ('VOC', lambda: tea.VOC, 'USD/yr'),
-                    ('FOC', lambda: tea.FOC, 'USD/yr'),
-                    ('NPV', lambda: tea.NPV, 'USD'),
+                    ('TCI', lambda: tea.TCI * exchange_rate, currency),
+                    ('VOC', lambda: tea.VOC * exchange_rate, f'{currency}/yr'),
+                    ('FOC', lambda: tea.FOC * exchange_rate, f'{currency}/yr'),
+                    ('NPV', lambda: tea.NPV * exchange_rate, currency),
                     ('IRR', lambda: tea.IRR, '-'),
                 ])
             if 'Flowsheet' in sheets:
@@ -4820,7 +4939,7 @@ class System:
 
     def _report_tables(self, sheets, stage, allocation_method, products,
                        stream_products, described_units, main_product,
-                       stream_properties):
+                       monetary_units, stream_properties):
         # Return (sheet name, tables) pairs in the order they are reported
         tea = self.TEA
         units = sorted(self.units, key=lambda x: x.line)
@@ -4828,8 +4947,8 @@ class System:
         tables = []
         if 'Itemized costs' in sheets:
             if tea:
-                tables.append(('Itemized costs', [report.cost_table(tea)]))
-                tables.append(('Cash flow', [tea.get_cashflow_table()]))
+                tables.append(('Itemized costs', [report.cost_table(tea, monetary_units)]))
+                tables.append(('Cash flow', [tea.get_cashflow_table(monetary_units)]))
             else:
                 warn(f'Cannot find TEA object in {repr(self)}. Ignoring TEA sheets.',
                      RuntimeWarning, stacklevel=3)
@@ -4844,13 +4963,16 @@ class System:
 
         if 'Utilities' in sheets:
             tables.append(('Utilities', [
-                *report.heat_utility_tables(cost_units),
-                report.power_utility_table(cost_units),
-                *report.other_utilities_table(cost_units),
+                *report.heat_utility_tables(cost_units, monetary_units),
+                report.power_utility_table(cost_units, monetary_units),
+                *report.other_utilities_table(cost_units, monetary_units),
             ]))
 
         if 'Design requirements' in sheets:
-            tables.append(('Design requirements', report.unit_result_tables(cost_units)))
+            tables.append(('Design requirements', report.unit_result_tables(cost_units, monetary_units=monetary_units)))
+
+        if 'Equipment scale-up' in sheets:
+            tables.append(('Equipment scale-up', [report.scaled_up_equipment_table(units)]))
 
         if 'Reactions' in sheets:
             tables.append(('Reactions', report.unit_reaction_tables(units)))
@@ -4859,13 +4981,13 @@ class System:
             tables.append(('Water mass balance', [report.water_mass_balance_table(self)]))
 
         if 'CAPEX' in sheets:
-            CAPEX = tea.CAPEX_table()
+            CAPEX = tea.CAPEX_table(monetary_units=monetary_units)
             if not (CAPEX is NotImplemented):
                 tables.append(('CAPEX', [CAPEX]))
 
         if 'OPEX' in sheets:
-            VOC = tea.VOC_table(products=main_product or ())
-            FOC = tea.FOC_table()
+            VOC = tea.VOC_table(products=main_product or (), monetary_units=monetary_units)
+            FOC = tea.FOC_table(monetary_units=monetary_units)
             if FOC is NotImplemented:
                 OPEX = [VOC]
             else:
@@ -5018,10 +5140,16 @@ class System:
         if recycle:
             if self._iter == 0: return None
             s = '' if isinstance(recycle, Stream) else 's'
-            return (f"\nHighest convergence error among components in recycle"
+            info = (f"\nHighest convergence error among components in recycle"
                     f"\nstream{s} {self._get_recycle_info()} after {self._iter} loops:"
                     f"\n- flow rate   {self._mol_error:.2e} kmol/hr ({self._rmol_error*100.:.2g}%)"
                     f"\n- temperature {self._T_error:.2e} K ({self._rT_error*100.:.2g}%)")
+            if self.algorithm == 'Phenomena based':
+                conf = self.stage_configuration(aggregated=False)
+                index = conf.material_errors.argmax()
+                info += (f"\nHighest material balance residual: {conf.material_errors[index]:.2e} "
+                         f"kmol/hr ({conf.stages[0].chemicals.IDs[index]})")
+            return info
         elif self.subsystems:
             sys = max(
                 self.subsystems, key=lambda i: max(

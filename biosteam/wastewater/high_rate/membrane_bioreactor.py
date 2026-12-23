@@ -108,7 +108,11 @@ class AnMBR(bst.Unit):
     _N_outs = 4 # biogas, effluent, waste sludge, air (optional)
 
     # Equipment-related parameters
-    F_BM_pumps = 1.18 * (1+0.007/100) # 0.007 is for  miscellaneous costs
+    # 0.007 (0.7%) is for miscellaneous costs. Note: the prior Shoener et al.
+    # MATLAB script used 1+0.007/100 (0.007%), likely a typo for 0.7% (1+0.007);
+    # retained as 1+0.007 here to match PolishingFilter:
+    # https://github.com/QSD-Group/AnMBR/blob/5241d302db41795a08988d4e7eb93d39bd4d9d67/Codes_Data/A_B_script.m#L612
+    F_BM_pumps = 1.18 * (1+0.007)
     _F_BM_default = {
         'Membrane': 1 + 0.15, # assume 15% for replacement labor
         'Pumps': F_BM_pumps,
@@ -350,7 +354,7 @@ class AnMBR(bst.Unit):
         sludge_conc = self._sludge_conc
         insolubles = tuple(i.ID for i in self.chemicals if i.ID in default_insolubles)
         m_insolubles = sludge.imass[insolubles].sum()
-        if m_insolubles/sludge.F_vol <= sludge_conc:
+        if sludge.F_vol > 0 and m_insolubles/sludge.F_vol <= sludge_conc:
             old = sludge.ivol['Water']
             sludge.ivol['Water'] = new = min(m_insolubles/sludge_conc, sludge.ivol['Water'] + perm.ivol['Water'])
             perm.ivol['Water'] += old - new
@@ -399,6 +403,8 @@ class AnMBR(bst.Unit):
             Q_cross_flow = 53.5 * self.v_cross_flow
             Q_R_cmh = self.N_mod_tot * Q_cross_flow # total retentate flow rate, [m3/hr]
             Q_R_mgd = Q_R_cmh * _cmh_to_mgd # [mgd]
+        else:
+            Q_R_mgd = 0.
 
         Q_mgd, recir_ratio = self.Q_mgd, self.recir_ratio
         if Q_mgd*recir_ratio >= Q_R_mgd:
@@ -412,7 +418,7 @@ class AnMBR(bst.Unit):
         if self.add_GAC:
             Q_upflow_req = (self.v_GAC/_ft_to_m) * \
                 self.L_membrane_tank*self.W_tank*self.N_train * 24 * _ft3_to_gal / 1e6
-            Q_IR_add_mgd = max(0, (Q_mgd+Q_IR_mgd)-Q_upflow_req)
+            Q_IR_add_mgd = max(0, Q_upflow_req - (Q_mgd+Q_IR_mgd))
             Q_IR_mgd += Q_IR_add_mgd
             self._recir_ratio = Q_IR_mgd / Q_mgd
 
@@ -1286,7 +1292,9 @@ class AnMBR(bst.Unit):
                     raise ValueError('`biodegradability` should be within [0, 1], '
                                      f'the input value for chemical "{k}" is '
                                      'outside the range.')
-            self._biodegradability = dict.fromkeys(self.chemicals.IDs, i).update(i)
+            bd = dict.fromkeys(self.chemicals.IDs, 0.)
+            bd.update(i)
+            self._biodegradability = bd
         self._refresh_rxns()
 
     @property

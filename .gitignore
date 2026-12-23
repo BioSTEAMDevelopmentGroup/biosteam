@@ -15,6 +15,8 @@ benchmark/graphs/*
 *.pyo
 *.svg
 *.png
+!biosteam/graphics/*.svg
+!biosteam/graphics/*.png
 *.npy
 *.xlsx
 .gitignore

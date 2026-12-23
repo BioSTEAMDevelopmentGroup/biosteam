@@ -341,11 +341,11 @@ def test_mse_vle_with_nonvolatile():
         for i in MSE.outs: assert np.isfinite(i.mol).all()
         assert np.isfinite([i.T for i in MSE.stages]).all()
     
-def test_mse_damping():
-    bst.F.set_flowsheet('mse_damping')
+def test_mse_anderson_damping():
+    bst.F.set_flowsheet('mse_anderson_damping')
     bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
-    MSE = ethanol_water_column(algorithms='phenomena', maxiter=5)
-    MSE.damping = 0.3
+    MSE = ethanol_water_column(algorithms='phenomena', methods='anderson', maxiter=10)
+    MSE.method_options = {'anderson': {'memory': 3, 'damping': 0.3}}
     MSE.simulate()
     check_column(MSE)
 
@@ -397,5 +397,5 @@ if __name__ == '__main__':
     test_phenomena_based_lle_stages()
     test_mse_lle_algorithms()
     test_mse_vle_with_nonvolatile()
-    test_mse_damping()
+    test_mse_anderson_damping()
     test_stage_equilibrium_specifications()

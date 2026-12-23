@@ -1007,12 +1007,12 @@ class Unit:
             [i.mol for i in outs],
             -sum([i.mol for i in ins], 0)
         )
-        if hasattr(self, '_dmol'):
-            f = bst.PhasePartition.dmol_relaxation_factor
-            self._dmol = dmol = f * self._dmol + (1 - f) * new
+        if hasattr(self, '_conversion'):
+            f = bst.PhasePartition.conversion_relaxation_factor
+            self._conversion = conversion = f * self._conversion + (1 - f) * new
         else: # First iteration
-            self._dmol = dmol = new
-        self._dmol[np.abs(dmol) < 1e-9] = 0.
+            self._conversion = conversion = new
+        self._conversion[np.abs(conversion) < 1e-9] = 0.
         self._duty = self.Hnet
         Ts_new = [i.T for i in outs]
         if all([i == j for i, j in zip(Ts_new, Ts)]): # T constant
@@ -1074,11 +1074,11 @@ class Unit:
         ones = np.ones(N)
         predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
         try:
-            dmol = self._dmol
+            conversion = self._conversion
         except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
         else:
-            rhs = predetermined_flow + dmol
+            rhs = predetermined_flow + conversion
         mol_total = sum([i.mol for i in outs])
         for s in outs:
             split = s.mol / mol_total
@@ -1098,8 +1098,8 @@ class Unit:
         """
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
         if self.specified_variable == 'Q':
-            dmol = self._dmol
-            if dmol.any(): 
+            conversion = self._conversion
+            if conversion.any(): 
                 dH = self._duty + sum([i.Hf for i in self.outs]) - sum([i.Hf for i in self.ins]) 
             else:
                 dH = self._duty
@@ -1126,7 +1126,7 @@ class Unit:
         outs = self.flat_outs
         predetermined_flow = sum([i.F_mol for i in fresh_inlets])
         try:
-            dF_mol = self._dmol.sum()
+            dF_mol = self._conversion.sum()
         except AttributeError: # Nonlinearities not yet updated
             rhs = predetermined_flow
         else:
@@ -1767,6 +1767,7 @@ class Unit:
             args: Optional[tuple]=(),
             impacted_units: Optional[tuple[Unit, ...]]=None,
             prioritize: Optional[bool]=None,
+            phenomena: Optional[bool]=None,
         ):
         """
         Add a specification.
@@ -1785,6 +1786,10 @@ class Unit:
             run itermediate upstream units when simulating.
         prioritize :
             Whether to prioritize the unit operation within a recycle loop (if any).
+        phenomena :
+            Whether to run the specification function (without running the 
+            unit operation) at the start of each iteration of a 
+            phenomena-based simulation. Defaults to False.
             
         Examples
         --------
@@ -1801,9 +1806,9 @@ class Unit:
         This method also works as a decorator.
 
         """
-        if not f: return lambda f: self.add_specification(f, run, args, impacted_units, prioritize)
+        if not f: return lambda f: self.add_specification(f, run, args, impacted_units, prioritize, phenomena)
         if not callable(f): raise ValueError('specification must be callable')
-        self._specifications.append(ProcessSpecification(f, args, impacted_units))
+        self._specifications.append(ProcessSpecification(f, args, impacted_units, bool(phenomena)))
         if run is not None: self.run_after_specifications = run
         if prioritize is not None: self.prioritize = prioritize
         return f
@@ -1878,6 +1883,13 @@ class Unit:
             return
         self._run_with_specifications()
         
+    def _update_phenomena_specifications(self):
+        """Run the specification functions added with `phenomena=True` 
+        (without running the unit operation). Systems call this method at 
+        the start of each iteration of a phenomena-based simulation."""
+        for specification in self._specifications:
+            if specification.phenomena: specification.f(*specification.args)
+    
     def _run_with_specifications(self):
         specifications = self._specifications
         if specifications:
@@ -3495,11 +3507,12 @@ class Unit:
 # %% Process specification
 
 class ProcessSpecification:
-    __slots__ = ('f', 'args', 'impacted_units', 'path')
+    __slots__ = ('f', 'args', 'impacted_units', 'path', 'phenomena')
     
-    def __init__(self, f, args, impacted_units):
+    def __init__(self, f, args, impacted_units, phenomena=False):
         self.f = f
         self.args = args
+        self.phenomena = phenomena
         if impacted_units: 
             self.impacted_units = tuple(impacted_units)
         else:
@@ -3534,6 +3547,7 @@ class BoundedNumericalSpecification:
         'f', 'x0', 'x1', 'y0', 'y1', 'x', 'xtol', 'ytol', 'args', 
         'maxiter', 'checkroot', 'checkiter', 'checkbounds', 'x_last',
     )
+    phenomena = False # Not run at the start of phenomena-based iterations
     
     def __init__(self, 
             f: Callable,

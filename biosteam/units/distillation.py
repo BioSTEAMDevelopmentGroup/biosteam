@@ -52,7 +52,6 @@ from .._unit import design_input
 from .splitting import MockSplitter
 from .._graphics import vertical_column_graphics
 from scipy.optimize import brentq
-from warnings import warn
 import biosteam as bst
 from math import inf, sqrt, exp, pi
 from .heat_exchange import HXutility
@@ -86,6 +85,10 @@ class RefluxDrum(design.PressureVessel, Unit):
         * [1] Liquid product
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     has_glycol_groups=False : bool
         True if glycol groups are present in the mixture.
     has_amine_groups=False : bool
@@ -201,6 +204,10 @@ class Distillation(Unit, isabstract=True):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -369,6 +376,13 @@ class Distillation(Unit, isabstract=True):
         self._vessel_material = vessel_material
         F_M = self.F_M
         F_M['Rectifier tower'] = F_M['Stripper tower'] = F_M['Tower'] = distillation_column_material_factors[vessel_material]
+
+    vessel_material_grade = design_input(
+        default=None,
+        doc="Grade of the vessel material (e.g., 'SA-285 grade C' for carbon steel), "
+            "which sets the maximum allowable stress. If None, the first grade "
+            "available for the vessel material is used.",
+    )
 
     def _init(self,
             LHK,
@@ -705,10 +719,7 @@ class Distillation(Unit, isabstract=True):
         LNK_mol = mol[LNK_index]
         HNK_mol = mol[HNK_index]
         gases_mol = mol[gases_index]
-        try:
-            solids_mol = mol[solids_index]
-        except:
-            breakpoint()
+        solids_mol = mol[solids_index]
         
         # Mass balance for non-keys
         distillate, bottoms_product = self.outs
@@ -938,7 +949,7 @@ class Distillation(Unit, isabstract=True):
         L = bottoms_product.F_mass # To get liquid going down
         F_LV = design.compute_flow_parameter(L, V, rho_V, rho_L)
         C_sbf = design.compute_max_capacity_parameter(TS, F_LV)
-        sigma = condensate.get_property('sigma', 'dyn/cm')
+        sigma = bottoms_product.get_property('sigma', 'dyn/cm')
         U_f = design.compute_max_vapor_velocity(C_sbf, sigma, rho_L, rho_V, F_F, A_ha)
         A_dn = self._downcomer_area_fraction
         if A_dn is None:
@@ -948,10 +959,10 @@ class Distillation(Unit, isabstract=True):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
         if is_divided:
             Design['Rectifier stages'] = Rstages
             Design['Stripper stages'] =  Sstages
@@ -959,15 +970,15 @@ class Distillation(Unit, isabstract=True):
             Design['Stripper height'] = H_S = design.compute_tower_height(TS, Sstages-1) * 3.28
             Design['Rectifier diameter'] = R_diameter
             Design['Stripper diameter'] = S_diameter
-            Design['Rectifier wall thickness'] = tv = design.compute_tower_wall_thickness(Po, R_diameter, H_R)
-            Design['Stripper wall thickness'] = tv = design.compute_tower_wall_thickness(Po, S_diameter, H_S)
-            Design['Rectifier weight'] = design.compute_tower_weight(R_diameter, H_R, tv, rho_M)
-            Design['Stripper weight'] = design.compute_tower_weight(S_diameter, H_S, tv, rho_M)
+            Design['Rectifier wall thickness'] = tv_R = design.compute_tower_wall_thickness(Po, R_diameter, H_R, S=S, M=M)
+            Design['Stripper wall thickness'] = tv_S = design.compute_tower_wall_thickness(Po, S_diameter, H_S, S=S, M=M)
+            Design['Rectifier weight'] = design.compute_tower_weight(R_diameter, H_R, tv_R, rho_M)
+            Design['Stripper weight'] = design.compute_tower_weight(S_diameter, H_S, tv_S, rho_M)
         else:
             Design['Actual stages'] = Rstages + Sstages
             Design['Height'] = H = design.compute_tower_height(TS, Rstages+Sstages-2) * 3.28
             Design['Diameter'] = Di = max((R_diameter, S_diameter))
-            Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+            Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
             Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
         self._simulate_components()
     
@@ -1245,6 +1256,10 @@ class BinaryDistillation(Distillation, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -1336,25 +1351,25 @@ class BinaryDistillation(Distillation, new_graphics=False):
                              Rectifier height                         ft              34.7
                              Stripper height                          ft              31.7
                              Rectifier diameter                       ft              3.93
-                             Stripper diameter                        ft              3.19
-                             Rectifier wall thickness                 in             0.312
-                             Stripper wall thickness                  in             0.312
-                             Rectifier weight                         lb             6e+03
-                             Stripper weight                          lb          4.43e+03
+                             Stripper diameter                        ft                 3
+                             Rectifier wall thickness                 in             0.438
+                             Stripper wall thickness                  in             0.438
+                             Rectifier weight                         lb          8.42e+03
+                             Stripper weight                          lb          5.82e+03
     Purchase cost            Rectifier trays                         USD           1.5e+04
-                             Stripper trays                          USD          1.25e+04
-                             Rectifier tower                         USD          4.56e+04
+                             Stripper trays                          USD          1.21e+04
+                             Rectifier tower                         USD          4.91e+04
                              Rectifier platform and ladders          USD          1.39e+04
-                             Stripper tower                          USD          3.83e+04
-                             Stripper platform and ladders           USD          1.14e+04
+                             Stripper tower                          USD          4.08e+04
+                             Stripper platform and ladders           USD          1.09e+04
                              Condenser - Floating head               USD          3.33e+04
                              Reflux drum - Pressure vessel           USD          1.02e+04
                              Reflux drum - Platform and ladders      USD          3.02e+03
                              Pump - Pump                             USD          4.37e+03
                              Pump - Motor                            USD               370
                              Reboiler - Floating head                USD          3.52e+04
-    Total purchase cost                                              USD          2.23e+05
-    Installed equipment cost                                         USD          7.74e+05
+    Total purchase cost                                              USD          2.28e+05
+    Installed equipment cost                                         USD          7.97e+05
     Utility cost                                                  USD/hr              57.4
     
     Binary distillation with full-condenser
@@ -1823,6 +1838,10 @@ class ShortcutColumn(Distillation, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -1912,25 +1931,25 @@ class ShortcutColumn(Distillation, new_graphics=False):
                              Rectifier height                         ft              31.7
                              Stripper height                          ft              50.9
                              Rectifier diameter                       ft              4.52
-                             Stripper diameter                        ft              3.64
-                             Rectifier wall thickness                 in             0.312
-                             Stripper wall thickness                  in             0.312
-                             Rectifier weight                         lb          6.45e+03
-                             Stripper weight                          lb          7.93e+03
+                             Stripper diameter                        ft              3.28
+                             Rectifier wall thickness                 in               0.5
+                             Stripper wall thickness                  in               0.5
+                             Rectifier weight                         lb          1.03e+04
+                             Stripper weight                          lb          1.14e+04
     Purchase cost            Rectifier trays                         USD          1.52e+04
-                             Stripper trays                          USD          2.01e+04
-                             Rectifier tower                         USD          4.76e+04
+                             Stripper trays                          USD           1.9e+04
+                             Rectifier tower                         USD          5.48e+04
                              Rectifier platform and ladders          USD          1.42e+04
-                             Stripper tower                          USD          5.38e+04
-                             Stripper platform and ladders           USD          1.81e+04
+                             Stripper tower                          USD          5.78e+04
+                             Stripper platform and ladders           USD          1.69e+04
                              Condenser - Floating head               USD          4.07e+04
                              Reflux drum - Pressure vessel           USD          1.03e+04
                              Reflux drum - Platform and ladders      USD          3.02e+03
                              Pump - Pump                             USD          4.36e+03
                              Pump - Motor                            USD               381
                              Reboiler - Floating head                USD          2.59e+04
-    Total purchase cost                                              USD          2.54e+05
-    Installed equipment cost                                         USD          8.82e+05
+    Total purchase cost                                              USD          2.63e+05
+    Installed equipment cost                                         USD          9.25e+05
     Utility cost                                                  USD/hr              97.9
     
     """
@@ -2243,6 +2262,10 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -2298,7 +2321,7 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
                         MTBE        0.000309
     
     >>> stripper.results()
-    Stripper                                           Units
+    Stripper                                           Units              
     Design inputs            Number of stages                            2
                              Weir height                               0.1
                              Tray spacing                 mm           450
@@ -2312,13 +2335,13 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
                              Actual stages                               4
                              Height                       ft          19.9
                              Diameter                     ft             3
-                             Wall thickness               in         0.312
-                             Weight                       lb      2.71e+03
+                             Wall thickness               in         0.438
+                             Weight                       lb       3.8e+03
     Purchase cost            Trays                       USD      5.59e+03
-                             Tower                       USD      2.91e+04
+                             Tower                       USD      3.35e+04
                              Platform and ladders        USD      7.52e+03
-    Total purchase cost                                  USD      4.23e+04
-    Installed equipment cost                             USD      1.57e+05
+    Total purchase cost                                  USD      4.66e+04
+    Installed equipment cost                             USD      1.76e+05
     Utility cost                                      USD/hr             0
     
     """
@@ -2423,6 +2446,7 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
     tray_type = Distillation.tray_type
     tray_material = Distillation.tray_material
     vessel_material = Distillation.vessel_material
+    vessel_material_grade = Distillation.vessel_material_grade
     
     def _actual_stages(self):
         """Return a tuple with the actual number of stages for the rectifier and the stripper."""
@@ -2481,17 +2505,15 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-       
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
-            
         Design['Theoretical stages'] = self.N_stages
         Design['Actual stages'] = actual_stages = self._actual_stages()
         Design['Height'] = H = design.compute_tower_height(TS, actual_stages) * 3.28
         Design['Diameter'] = Di = diameter
-        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
+        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
         Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
 
     def _cost(self):
@@ -2550,6 +2572,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         Operating pressure [Pa].
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     tray_material : str, optional
         Tray construction material. Defaults to 'Carbon steel'.
     tray_type='Sieve' : 'Sieve', 'Valve', or 'Bubble cap'
@@ -2593,7 +2619,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     0.69
     
     >>> D1.results()
-    Distillation                                                   Units
+    Distillation                                                   Units                  
     Electricity              Power                                    kW             0.574
                              Cost                                 USD/hr            0.0449
     Cooling water            Duty                                  kJ/hr         -2.98e+06
@@ -2616,10 +2642,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                              Actual stages                                               7
                              Height                                   ft              24.3
                              Diameter                                 ft              3.32
-                             Wall thickness                           in             0.312
-                             Weight                                   lb          3.63e+03
+                             Wall thickness                           in             0.438
+                             Weight                                   lb           5.1e+03
     Purchase cost            Trays                                   USD          8.11e+03
-                             Tower                                   USD          3.43e+04
+                             Tower                                   USD          3.83e+04
                              Platform and ladders                    USD          9.43e+03
                              Condenser - Floating head               USD          2.36e+04
                              Reflux drum - Pressure vessel           USD          1.29e+04
@@ -2627,8 +2653,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                              Pump - Pump                             USD          4.35e+03
                              Pump - Motor                            USD               358
                              Reboiler - Floating head                USD          2.34e+04
-    Total purchase cost                                              USD           1.2e+05
-    Installed equipment cost                                         USD          4.15e+05
+    Total purchase cost                                              USD          1.24e+05
+    Installed equipment cost                                         USD          4.33e+05
     Utility cost                                                  USD/hr                49
     
     Simulate distillation column with a full condenser, 5 stages, a 0.673 reflux ratio, 
@@ -2646,9 +2672,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     >>> D1.simulate()
     >>> distillate, liquid = D1.outs
     >>> distillate.imol['Ethanol'] / feed.imol['Ethanol']
-    0.81
+    0.94
     >>> distillate.imol['Ethanol'] / distillate.F_mol
-    0.709
+    0.682
     
     Notes
     -----
@@ -2700,11 +2726,17 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     tray_type = Distillation.tray_type
     tray_material = Distillation.tray_material
     vessel_material = Distillation.vessel_material
+    vessel_material_grade = Distillation.vessel_material_grade
     vacuum_system_preference: str = design_input(
         default='Liquid-ring pump',
         doc="If a vacuum system is needed, it will choose one according to this "
             "preference ('Liquid-ring pump', 'Steam-jet ejector', or 'Dry-vacuum pump'). "
             "Defaults to 'Liquid-ring pump'.",
+    )
+    diameter = design_input(
+        'Diameter', 'ft', lb=0, default=None,
+        doc="Enforced column diameter. If None, the diameter is estimated "
+            "from the flooding velocity.",
     )
     
     def _init(self, 
@@ -2724,6 +2756,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             vlle=False,
             specifications_by_weight=False,
             LHK=None, # For estimating stage efficiency
+            homotopy_starting_point=None,
+            outer_loop_parameters=None,
         ):
         if full_condenser: 
             if liquid_side_draws is None:
@@ -2732,7 +2766,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                 if reflux is None:
                     liquid_side_draws[0] = 1.
                 else:
-                    liquid_side_draws[0] = reflux / (1 + reflux)
+                    # The distillate is the fraction of the condensate 
+                    # that is not refluxed; reflux is L / D
+                    liquid_side_draws[0] = 1 / (1 + reflux)
             reflux = inf # Boil-up is 0
         if LHK is None and self.stage_efficiency is None:
             self.stage_efficiency = 0.6 # Cannot estimate stage efficiency without light and heavy keys
@@ -2756,13 +2792,25 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                       max_attempts=max_attempts,
                       maxiter=maxiter,
                       vlle=vlle,
-                      specifications_by_weight=specifications_by_weight)
+                      specifications_by_weight=specifications_by_weight,
+                      homotopy_starting_point=homotopy_starting_point,
+                      outer_loop_parameters=outer_loop_parameters)
         
         self._load_components()
-        self._last_args = (
-            self.N_stages, self.feed_stages, self.vapor_side_draws, 
-            self.liquid_side_draws, self.use_cache, *self._ins, 
-            self.partition_data, self.P, self.stage_specifications,
+        self._last_args = self._stage_arguments()
+    
+    def _stage_arguments(self):
+        # Values of the arguments that define the stages; copies are made
+        # so that changes in place (e.g., through the reflux setter) are 
+        # noticed at setup.
+        return (
+            self.N_stages, tuple(self.feed_stages), 
+            tuple(self.vapor_side_draws.items()), 
+            tuple(self.liquid_side_draws.items()), 
+            self.use_cache, *self._ins, 
+            id(self.partition_data), 
+            tuple(np.atleast_1d(self.P).tolist()), 
+            tuple(self.stage_specifications.items()),
         )
         
     @property
@@ -2789,10 +2837,8 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
     
     def _setup(self):
         super()._setup()
-        args = (self.N_stages, self.feed_stages, self.vapor_side_draws, 
-                self.liquid_side_draws, self.use_cache, *self._ins, 
-                self.partition_data, self.P, self.stage_specifications)
-        if args is not self._last_args:
+        args = self._stage_arguments()
+        if args != self._last_args:
             MultiStageEquilibrium._init(
                 self, N_stages=self.N_stages,
                 feed_stages=self.feed_stages,
@@ -2808,6 +2854,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                 vle_decomposition=self.vle_decomposition,
                 vlle=self._vlle,
                 specifications_by_weight=self.specifications_by_weight,
+                maxiter=self.maxiter,
+                max_attempts=self.max_attempts,
+                homotopy_starting_point=self.homotopy_starting_point,
             )
             self._last_args = args
     
@@ -2898,7 +2947,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             return self.N_stages, np.ceil(self.N_stages / eff)
        
     def update_liquid_holdup(self):
-        diameter = self.estimate_diameter() 
+        diameter = self.estimate_diameter() if self.diameter is None else self.diameter
         hw = weir_height = self._tray_spacing * self.weir_height * 0.0393701 # mm to inches
         area = diameter * diameter * pi / 4
         b = 2/3
@@ -2907,15 +2956,21 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         for i in self.stage_reactions:
             partition = partitions[i]
             vapor, liquid = partition.outs
+            # The holdup is stored on the partition (the source of the liquid) 
+            # so that reaction rates can find it from the liquid stream.
             if liquid.isempty():
-                stages[i].liquid_holdup_volume = 0
+                partition.liquid_holdup_volume = 0
                 continue
             elif vapor.isempty():
                 Ks = 0
             else:
                 rho_V = vapor.rho
                 rho_L = liquid.rho
-                active_area = area * (1 - 2 * partition.downcomer_area_fraction)
+                A_dn = self._downcomer_area_fraction
+                if A_dn is None: 
+                    F_LV = design.compute_flow_parameter(liquid.F_mass, vapor.F_mass, rho_V, rho_L)
+                    A_dn = design.compute_downcomer_area_fraction(F_LV)
+                active_area = area * (1 - 2 * A_dn)
                 Ua = vapor.get_total_flow('ft3/s') / active_area
                 Ks = Ua * sqrt(rho_V / (rho_L - rho_V)) # Capacity parameter    
             Phi_e = exp(-4.257 * Ks**0.91) # Effective relative froth density 
@@ -2923,8 +2978,10 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             # TODO: Compute weir length for other Ad/A
             qL = liquid.get_total_flow('gal/min')
             CL = 0.362 + 0.317 * exp(-3.5 * weir_height)
-            hL = Phi_e * (hw + CL * (qL / (Lw * Phi_e)) ** b) # equivalent height of clear liquid holdup [in]
-            stages[i].liquid_holdup_volume = hL * area * 0.00236155 # m3 
+            # Equivalent height of clear liquid holdup [in]; the froth density
+            # is distributed so that it cannot divide by zero near flooding
+            hL = Phi_e * hw + CL * (qL / Lw) ** b * Phi_e ** (1 - b)
+            partition.liquid_holdup_volume = hL * area * 0.00236155 # m3 
        
     def estimate_diameter(self): # ft
         diameters = []
@@ -2935,6 +2992,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         for i in self.stages:
             vapor, liquid = i.partition.outs
             if liquid.isempty() or vapor.isempty(): continue
+            if vapor.phase != 'g': continue # Total condenser; not a tray
             rho_L = liquid.rho
             V = vapor.F_mass
             V_vol = vapor.get_total_flow('m^3/s')
@@ -2961,17 +3019,17 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         if isinstance(P, Iterable): P = P.max()
         Po = P * 0.000145078 # to psi
         rho_M = material_densities_lb_per_in3[self.vessel_material]
-        if Po < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=RuntimeWarning)
         N_theoretical, N_actual = self._actual_stages()
         TS = self._tray_spacing
         Design['Theoretical stages'] = N_theoretical
         Design['Actual stages'] = actual_stages = N_actual - (bool(self.condenser) + bool(self.reboiler))
         Design['Height'] = H = design.compute_tower_height(TS, actual_stages) * 3.28
-        Design['Diameter'] = Di = self.estimate_diameter()
-        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H)
+        Design['Diameter'] = Di = self.estimate_diameter() if self.diameter is None else self.diameter
+        S, M = design.vessel_material_properties(
+            self, self.vessel_material, self.vessel_material_grade, 
+            max([i.T for i in self.outs]), # Hottest operating temperature
+        )
+        Design['Wall thickness'] = tv = design.compute_tower_wall_thickness(Po, Di, H, S=S, M=M)
         Design['Weight'] = design.compute_tower_weight(Di, H, tv, rho_M)
 
     def _simulate_condenser_and_reboiler(self):

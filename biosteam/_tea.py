@@ -801,9 +801,15 @@ class TEA:
             raise RuntimeError('depreciation schedule is longer than plant lifetime')
         D[start:start + N_depreciation_years] = TDC * depreciation_array
 
-    def get_cashflow_table(self):
+    def get_cashflow_table(self, monetary_units=None):
         """
         Return DataFrame of the cash flow analysis. 
+        
+        Parameters
+        ----------
+        monetary_units : tuple[str, float], optional
+            Name of currency and its exchange rate per USD (e.g., ('SGD', 1.3)).
+            Defaults to USD.
         
         Notes
         -----
@@ -913,11 +919,17 @@ class TEA:
         DF[:] = 1 / (1. + self.discount_rate)**duration_array
         NPV[:] = CF * DF
         CNPV[:] = NPV.cumsum()
-        DF *= 1e6
-        data /= 1e6
+        if monetary_units is None:
+            columns = cashflow_columns
+            exchange_rate = 1
+        else:
+            currency, exchange_rate = monetary_units
+            columns = [i.replace('MM$', f'MM{currency}') for i in cashflow_columns]
+        DF *= 1e6 / exchange_rate
+        data *= exchange_rate / 1e6
         return pd.DataFrame(data.transpose(),
                             index=duration_array,
-                            columns=cashflow_columns)
+                            columns=columns)
     @property
     def NPV(self) -> float:
         """
@@ -1146,18 +1158,20 @@ class TEA:
         return current_price + sales / price2cost 
         
     def VOC_table(
-            self, products, functional_unit='MT', with_products=False, 
+            self, products, functional_unit='MT', with_products=False,
+            monetary_units=None,
         ):
         return bst.report.voc_table(
             [self.system], products, 
             system_names=None, functional_unit=functional_unit,
-            with_products=with_products, dataframe=True
+            with_products=with_products, dataframe=True,
+            monetary_units=monetary_units,
         )
         
-    def CAPEX_table(self):
+    def CAPEX_table(self, monetary_units=None):
         return NotImplemented
     
-    def FOC_table(self):
+    def FOC_table(self, monetary_units=None):
         return NotImplemented
     
     def solve_sales(self):

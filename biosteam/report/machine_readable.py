@@ -25,6 +25,7 @@ sheet_descriptions = {
     'Stream table': 'Material flow rates and thermal conditions of all streams.',
     'Utilities': 'Utility requirements and costs for each unit operation.',
     'Design requirements': 'Detailed design results for each unit operation.',
+    'Equipment scale-up': 'Exponential scaling factors of equipment purchase costs.',
     'Reactions': 'Stoichiometric reactions modeled in the system.',
     'Water mass balance': 'Mass balance of water including input, output, and reacted streams.',
     'CAPEX': 'Capital expenditures accounting.',

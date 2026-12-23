@@ -180,14 +180,14 @@ class SinglePhaseReactor(AbstractStirredTankReactor):
                              Residence time                     hr                  0.9
                              Length                             ft                 38.6
                              Diameter                           ft                 12.9
-                             Weight                             lb             2.38e+05
-                             Wall thickness                     in                 1.62
+                             Weight                             lb             2.13e+05
+                             Wall thickness                     in                 1.45
                              Jacketed diameter                  ft                 13.2
-    Purchase cost            Pressure vessel                   USD             8.58e+05
+    Purchase cost            Pressure vessel                   USD             7.88e+05
                              Platform and ladders              USD              3.6e+04
                              Agitator - Agitator               USD             5.77e+04
-    Total purchase cost                                        USD             9.52e+05
-    Installed equipment cost                                   USD             2.24e+06
+    Total purchase cost                                        USD             8.82e+05
+    Installed equipment cost                                   USD             2.07e+06
     Utility cost                                            USD/hr                 17.3
     
     '''

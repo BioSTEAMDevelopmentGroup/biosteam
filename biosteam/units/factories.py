@@ -16,16 +16,70 @@ import numpy as np
 
 _add_cost = decorators.add_cost
 
-__all__ = ('df2unit', 'xl2dct', 'xl2mod', 'xl2txt')
+__all__ = ('df2unit', 'unit2df', 'xl2dct', 'xl2mod', 'xl2txt')
 
 def df2unit(clsname, cost_items, *, supercls=None, metacls=None):
     """Return Unit subclass from cost_options DataFrame."""
-    superclasses = (supercls,) if supercls else (Unit,)
+    if not supercls: supercls = Unit
     if not metacls: metacls = type(supercls)
-    cls = metacls.__new__(metacls, clsname, superclasses, {})
+    cls = metacls.__new__(metacls, clsname, (supercls,), {})
     for ID in cost_items:
-        _add_cost(cls, ID, *[(None if i is False else i) for i in cost_items[ID]], None, None, None)
+        _add_cost(cls, ID, *[(None if i is False else i) for i in cost_items[ID]], None, None, None, None)
     return cls
+
+def unit2df(unit):
+    """
+    Return a DataFrame of the cost items of a unit operation, with columns 
+    ordered as in `df2unit` and the excel files read by `xl2dct`.
+    
+    Parameters
+    ----------
+    unit : Unit
+        Unit operation with exponential scaling cost items 
+        (i.e., decorated with `bst.decorators.cost`).
+    
+    """
+    cls = type(unit)
+    base = cls.__bases__[0]
+    name = cls.__name__ if base is Unit else f"{base.__name__}-{cls.__name__}"
+    lifetime = unit.equipment_lifetime
+    columns = []
+    data = []
+    for ID, item in unit.cost_items.items():
+        columns.append((name, ID))
+        data.append([
+            item.basis,
+            item.units,
+            item.S,
+            False if item.lb is None else item.lb,
+            False if item.ub is None else item.ub,
+            item.CE,
+            item.cost,
+            item.n,
+            item.kW,
+            unit.F_BM[ID],
+            item.N or False,
+            lifetime.get(ID, False) if isinstance(lifetime, dict) else lifetime,
+        ])
+    index = [
+        'Basis',
+        'Units',
+        'Size',
+        'Lower bound',
+        'Upper bound',
+        'CEPCI',
+        'Cost (USD)',
+        'Exponent',
+        'Electricity (kW)',
+        'Installation factor',
+        'Number',
+        'Lifetime (yr)',
+    ]
+    return pd.DataFrame(
+        np.array(data, dtype=object).T, 
+        index=index,
+        columns=pd.MultiIndex.from_tuples(columns, names=('Unit', 'Item')),
+    )
 
 def df2dct(df):
     dct = {}

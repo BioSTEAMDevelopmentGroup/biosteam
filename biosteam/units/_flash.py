@@ -60,6 +60,10 @@ class Flash(design.PressureVessel, Unit):
         Molar composition of vapor (for binary mixtures).
     vessel_material : str, optional
         Vessel construction material. Defaults to 'Carbon steel'.
+    vessel_material_grade : str, optional
+        Grade of the vessel material, which sets the maximum allowable stress. 
+        Defaults to the first grade available for the vessel material 
+        (e.g., 'SA-285 grade C' for carbon steel).
     vacuum_system_preference : 'Liquid-ring pump', 'Steam-jet ejector', or 'Dry-vacuum pump'
         If a vacuum system is needed, it will choose one according to this
         preference. Defaults to 'Liquid-ring pump'.

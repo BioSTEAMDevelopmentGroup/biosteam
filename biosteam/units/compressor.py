@@ -533,11 +533,16 @@ class IsentropicCompressor(Compressor, new_graphics=False):
         self.design_results['Ideal duty'] = 0.
         self.Q = dH_isentropic / self.eta
         
+    def _update_energy_coefficient(self, stream, coefficients):
+        C = stream.C
+        coefficients[self, 'T'] = -C
+        return C * stream.T
+        
     def _create_energy_balance_equations(self):
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
         outlet = self.outs[0]
         C = outlet.C
-        coeff = {(self.outs[0], 'T'): C,
+        coeff = {(self, 'T'): C,
                  (outlet, 'F_mol'): outlet.h}
         Q = self.Q + outlet.T * C + sum([i.H for i in fresh_inlets])
         for i in process_inlets: 

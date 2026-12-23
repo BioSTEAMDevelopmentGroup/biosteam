@@ -21,7 +21,6 @@ References
 
 """
 import numpy as np
-from . import utils
 from numba import njit, objmode
 import biosteam as bst
 from warnings import warn
@@ -41,9 +40,18 @@ __all__ = ('compute_purchase_cost_of_trays',
            'compute_tower_diameter',
            'compute_tower_height')
 
-@njit(cache=True)
-def minimum_thickness_from_diameter(D):
-    return 0.03125 * D + 0.125
+# Minimum wall thicknesses [in] for vessel rigidity; one for each range of 
+# inside diameters [ft] (up to 4, 4-6, 6-8, 8-10, and over 10) [1]_.
+rigidity_diameters = np.array([4., 6., 8., 10.])
+rigidity_wall_thicknesses = np.array([1/4, 5/16, 3/8, 7/16, 1/2])
+
+# Vessels are fabricated from metal plates with thicknesses [in] in 
+# increments of 1/16 (3/16 to 1/2), 1/8 (5/8 to 2), and 1/4 (2 1/4 to 3) [1]_.
+plate_thicknesses = np.concatenate((
+    np.arange(3, 9) / 16,
+    np.arange(5, 17) / 8,
+    np.arange(9, 13) / 4,
+))
 
 @njit(cache=True)
 def _compute_purchase_cost_of_trays(N_T, Di, CE):
@@ -75,7 +83,7 @@ def compute_purchase_cost_of_trays(N_T, Di):
 @njit(cache=True)
 def _compute_empty_tower_cost(W, CE):
     logW = np.log(W)
-    return CE/500. * np.exp(7.2756 + 0.18255*logW + 0.02297*logW*logW)
+    return CE/567. * np.exp(10.5449 - 0.4672*logW + 0.05482*logW*logW)
 
 def compute_empty_tower_cost(W):
     """
@@ -144,84 +152,94 @@ def compute_tower_weight(Di, L, tv, rho_M):
 @njit(cache=True)
 def compute_tower_wall_thickness(Po, Di, L, S=15000., E=None, M=29.5):
     """
-    Return the wall thinkness [tv; in inches] designed to withstand the
-    internal pressure and the wind/earthquake load at the bottom.
+    Return the wall thinkness [ts; in inches] designed to withstand the
+    internal pressure (or the external pressure if under vacuum) and the 
+    wind/earthquake load at the bottom.
     
     Parameters
     ----------
     Po : float
-        Operating internal pressure [psi].
+        Operating internal pressure [psia].
     Di : float
         Internal diameter [ft].
     L : float
         Height [ft].
     S : float
-        Maximum stress [psi].
+        Maximum allowable stress [psi].
     E : float
-        Fractional weld efficiency
+        Fractional weld efficiency. Defaults to 0.85 for wall thicknesses 
+        up to 1.25 in and 1 otherwise.
     M : float
-        Elasticity [psi].
+        Modulus of elasticity [10^6 psi]. Defaults to 29.5 for carbon steel 
+        and low-alloy steel at 200 °F.
     
     Notes
     -----
     The wall thickness is given by [1]_. See source code for details.
-    
-    Warning
-    -------
-    This function is only applicable to positive internal pressures (no vacuums).
-    Vacuum pressure vessels may require stiffening rings and higher vessel thickness.
+    Vacuum vessels are designed to withstand the external pressure
+    without stiffening rings. The wall thickness includes a corrosion 
+    allowance of 1/8 in.
     
     """
     # TODO: Incorporate temperature for choosing S and M
+    # Equations and recommendations are from [1]_.
+    Di_ft = Di
     Di = Di*12. # ft to in
     L = L*12.
     
-    E_check = E is None
-    if E_check:
-        # Assume carbon steel with thickness more than 1.25 in
-        E = 1.0 
+    # Minimum thickness for vessel rigidity
+    ts_min = rigidity_wall_thicknesses[np.searchsorted(rigidity_diameters, Di_ft)]
     
-    # Get design pressure, which should be higher than operating pressure.
     Po_gauge = Po - 14.69
-    if Po_gauge < 5.:
-        Pd = 10.
-    elif Po_gauge < 1000.:
-        logPo = np.log(Po)
-        Pd = np.exp(0.60608 + 0.91615*logPo) + 0.0015655*logPo*logPo
+    if Po_gauge < 0.:
+        # Vacuum vessels must withstand the external (collapsing) pressure 
+        # without stiffening rings.
+        Pe = -Po_gauge # Maximum pressure difference [psi]
+        # Thickness to withstand the external pressure, Eq. (16.63); assumes 
+        # a thin wall (Do = Di) and is applicable to tE/Do < 0.05.
+        tE = 1.3*Di*(Pe*L/(M*1e6*Di))**0.4
+        # Correction to thickness, Eq. (16.64)
+        tEC = L*(0.18*Di - 2.2)*1e-5 - 0.19
+        tp = tE + tEC
     else:
-        Pd = 1.1*Po_gauge
+        # Get design pressure [psig], which should be higher than operating pressure.
+        if Po_gauge > 1000.:
+            Pd = 1.1*Po_gauge
+        else:
+            Pd = 10. # Recommended for 0 to 5 psig, also the lowest design pressure
+            if Po_gauge > 5.:
+                logPo = np.log(Po_gauge)
+                Pd_high = np.exp(0.60608 + 0.91615*logPo + 0.0015655*logPo*logPo) # Eq. (16.61)
+                if Pd_high > Pd: Pd = Pd_high
+        
+        # Calculate thinkess to withstand the internal pressure according 
+        # to the ASME pressure-vessel code, Eq. (16.60).
+        E_check = E is None
+        if E_check:
+            # Assume carbon steel with thickness more than 1.25 in
+            E = 1.0 
+        tp = Pd*Di/(2.*S*E-1.2*Pd)
+        if E_check:
+            # Weld efficiency of 0.85 for low thickness carbon steel
+            if tp < 1.25:
+                E = 0.85
+                tp = Pd*Di/(2.*S*E-1.2*Pd)
+    if tp < ts_min: tp = ts_min
     
-    # Calculate thinkess according to ASME pressure-vessel code.
-    ts = Pd*Di/(2.*S*E-1.2*Pd)
+    # Calculate thickness to withstand wind/earthquake load at the 
+    # bottom of the tower, Eq. (16.62).
+    Do = Di + 2.*tp
+    tw = 0.22*(Do + 18.)*L*L/(S*Do*Do)
     
-    if E_check:
-        # Weld efficiency of 0.85 for low thickness carbon steel
-        if ts < 1.25:
-            E = 0.85
-            ts = Pd*Di/(2.*S*E-1.2*Pd)
+    # Average of the thickness at the top (tp) and at the bottom (tp + tw)
+    tv = tp + 0.5*tw
     
     # Add corrosion allowence
-    ts += 1/8.
+    ts = tv + 1/8.
     
-    # Minimum thickness for vessel rigidity may be larger
-    Di_ft = Di/12.
-    ts_min = minimum_thickness_from_diameter(Di_ft) if Di_ft > 4. else 0.25
-    if ts < ts_min:
-        ts = ts_min
-    
-    # Calculate thickness to withstand wind/earthquake load
-    Do = Di + ts
-    tw = 0.22*(Do + 18.)*L*L/(S*Do*Do)
-    tv = tw if tw > ts else ts
-    
-    # Vessels are fabricated from metal plates with small increments
-    if tv < 0.5:
-        tv = utils.approx2step(tv, 3/16, 1/16)
-    elif tv < 2.:
-        tv = utils.approx2step(tv, 0.5, 1/8)
-    elif tv < 3.:
-        tv = utils.approx2step(tv, 2., 1/4)
-    return tv
+    # Round up to the next plate thickness (if available)
+    if ts <= 3.: ts = plate_thicknesses[np.searchsorted(plate_thicknesses, ts)]
+    return ts
 
 @njit(cache=True)
 def compute_tray_base_purchase_cost(Di):

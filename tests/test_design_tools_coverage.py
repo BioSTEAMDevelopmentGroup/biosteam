@@ -198,10 +198,16 @@ def test_pressure_vessel():
     assert V.vessel_type == 'Horizontal'
     assert all([i > 0 for i in V.baseline_purchase_costs.values()])
     assert any(['x2' in i for i in V.baseline_purchase_costs])
+    # Dimensions out of bounds for design/costing
     with pytest.warns(bst.exceptions.DesignWarning):
-        V._horizontal_vessel_design(10, 5, 20)
+        V._horizontal_vessel_design(100, 2, 20)
     with pytest.warns(bst.exceptions.DesignWarning):
-        V._vertical_vessel_design(10, 5, 20)
+        V._vertical_vessel_design(100, 5, 50)
+    # Vacuum vessels must withstand the external pressure
+    for vessel_design in (V._horizontal_vessel_design, V._vertical_vessel_design):
+        vacuum = vessel_design(0., 10, 40, check=False)
+        atmospheric = vessel_design(14.7, 10, 40, check=False)
+        assert vacuum['Wall thickness'] > atmospheric['Wall thickness']
     design = V._vertical_vessel_design(100, 5, 20, annular_diameter=0.5, check=False)
     assert design['Jacketed diameter'] > 5.5
     design = V._horizontal_vessel_design(100, 5, 20, annular_diameter=0.5, check=False)

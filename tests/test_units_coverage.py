@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use('Agg')
 import os
 import tempfile
+from unittest.mock import patch
 import pytest
 import biosteam as bst
 import numpy as np
@@ -105,16 +106,19 @@ def test_reversed_splitter_and_separator():
     S.split = {'Water': 0.1}
     assert S.isplit['Ethanol'] == 0 and S.isplit['Water'] == 0.1
     assert S.equation_node_names == ('overall_material_balance_node', 'separation_material_balance_node')
-    assert S._get_energy_departure_coefficient(feed) is None
-    assert S._create_energy_departure_equations() == []
+    coefficients = {}
+    assert S._update_energy_coefficient(feed, coefficients) == 0 and not coefficients
+    assert S._create_energy_balance_equations() == []
     S.T = None
     assert len(S.equation_node_names) == 3
     assert S.T_node is S.E_node
     assert S.get_E_node(feed) is S.T_node
     S.simulate()
-    assert S._get_energy_departure_coefficient(feed)[1] < 0
+    assert S._update_energy_coefficient(feed, coefficients) > 0
+    assert coefficients[S, 'T'] < 0
+    assert len(S._create_energy_balance_equations()) == 1
     T = top.T
-    S._update_energy_variable(1.)
+    S._update_variable('T', T + 1.)
     assert_allclose(top.T, T + 1)
 
 def test_unit_factories():
@@ -189,17 +193,22 @@ def test_fluidized_catalytic_cracking():
 
 def test_auxiliary_pressure_vessel():
     bst.settings.set_thermo(['Water'], cache=True)
-    V = bst.AuxiliaryPressureVessel(100, 5, 20, orientation='Horizontal', material='Stainless steel 316')
+    V = bst.AuxiliaryPressureVessel(100, 5, 20, 300., orientation='Horizontal', material='Stainless steel 316')
     assert V.design_results['Weight'] > 0
     assert V.design_results['Wall thickness'] > 0
     assert sum(V.baseline_purchase_costs.values()) > 0
-    V = bst.AuxiliaryPressureVessel(2e5, 2, 10, pressure_units='Pa', length_units='m')
+    V = bst.AuxiliaryPressureVessel(2e5, 2, 10, 300., pressure_units='Pa', length_units='m')
     assert V.design_results['Weight'] > 0
     assert sum(V.baseline_purchase_costs.values()) > 0
+    # Length out of bounds for design/costing
     with pytest.warns(bst.exceptions.DesignWarning):
-        bst.AuxiliaryPressureVessel(10, 5, 20)
+        bst.AuxiliaryPressureVessel(100, 5, 50, 300.)
+    # Vacuum vessels must withstand the external pressure
+    vacuum = bst.AuxiliaryPressureVessel(0., 10, 40, 300.)
+    atmospheric = bst.AuxiliaryPressureVessel(14.7, 10, 40, 300.)
+    assert vacuum.design_results['Wall thickness'] > atmospheric.design_results['Wall thickness']
     with pytest.raises(ValueError):
-        bst.AuxiliaryPressureVessel(100, 5, 20, orientation='Diagonal')
+        bst.AuxiliaryPressureVessel(100, 5, 20, 300., orientation='Diagonal')
 
 def test_spray_dryer():
     bst.F.set_flowsheet('spray_dryer')
@@ -378,6 +387,26 @@ def test_pump_types():
     P.simulate()
     assert P.design_results['Type'] != 'Centrifugal'
     assert_positive_costs(P)
+
+def test_pump_viscosity_required_only_for_default_selection():
+    bst.F.set_flowsheet('pump_without_viscosity')
+    bst.settings.set_thermo(['Water'], cache=True)
+    feed = bst.Stream(None, Water=200)
+
+    def missing_viscosity(stream):
+        raise RuntimeError("viscosity unavailable")
+
+    with patch.object(bst.Stream, 'nu', property(missing_viscosity)):
+        pump = bst.Pump(None, ins=feed, P=2e5, pump_type='Gear')
+        pump.simulate()
+        assert pump.design_results['Type'] == 'Gear'
+        assert pump.outs[0].P == 2e5
+        assert pump.power_utility.rate > 0
+
+        default_pump = bst.Pump(None, ins=feed.copy(), P=2e5)
+        with pytest.raises(RuntimeError, match="viscosity unavailable"):
+            default_pump.simulate()
+
 
 def test_vacuum_system_deduced_from_unit():
     bst.F.set_flowsheet('vacuum_system')
@@ -572,6 +601,7 @@ if __name__ == '__main__':
     test_single_phase_reactor_options()
     test_isenthalpic_valve_low_pressure()
     test_pump_types()
+    test_pump_viscosity_required_only_for_default_selection()
     test_vacuum_system_deduced_from_unit()
     test_adsorption_column_heuristic_design()
     test_adsorption_isotherm_fits()

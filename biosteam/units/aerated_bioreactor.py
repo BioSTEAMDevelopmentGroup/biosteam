@@ -165,7 +165,7 @@ class AeratedBioreactor(AbstractStirredTankReactor):
     outs...
     [0] vent  
         phase: 'g', T: 305.15 K, P: 101325 Pa
-        flow (kmol/hr): Water  239
+        flow (kmol/hr): Water  237
                         CO2    416
                         O2     603
                         N2     3.83e+03

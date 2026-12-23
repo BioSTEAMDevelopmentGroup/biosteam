@@ -204,16 +204,16 @@ class AbstractStirredTankReactor(PressureVessel, Unit, isabstract=True):
                              Residence time                            hr                    8
                              Length                                    ft                 50.5
                              Diameter                                  ft                 16.8
-                             Weight                                    lb             5.39e+04
-                             Wall thickness                            in                0.363
-    Purchase cost            Pressure vessel (x4)                     USD             1.18e+06
+                             Weight                                    lb             4.62e+04
+                             Wall thickness                            in                0.312
+    Purchase cost            Pressure vessel (x4)                     USD             1.07e+06
                              Platform and ladders (x4)                USD             2.12e+05
                              Heat exchanger - Floating head (x4)      USD             1.61e+05
                              Recirculation pump - Pump (x4)           USD              3.9e+04
                              Recirculation pump - Motor (x4)          USD             2.78e+03
                              Agitator - Agitator (x4)                 USD             4.53e+05
-    Total purchase cost                                               USD             2.05e+06
-    Installed equipment cost                                          USD             4.25e+06
+    Total purchase cost                                               USD             1.93e+06
+    Installed equipment cost                                          USD             3.96e+06
     Utility cost                                                   USD/hr                  152
     
     '''
@@ -391,8 +391,9 @@ class AbstractStirredTankReactor(PressureVessel, Unit, isabstract=True):
                 else:
                     V_reactor = V_total / N
             else:
+                N = self.N
                 V_total = F_vol * self.tau / self.V_wf
-                V_reactor = V_total / self.N
+                V_reactor = V_total / N
             Design['Reactor volume'] = V_reactor
             Design['Number of reactors'] = N
         D = cylinder_diameter_from_volume(V_reactor, self.length_to_diameter)
@@ -429,6 +430,13 @@ class AbstractStirredTankReactor(PressureVessel, Unit, isabstract=True):
             hx_outlet = hx_inlet.copy()
             hx_outlet.T += (dT_hx_loop if duty > 0. else -dT_hx_loop)
             dH = hx_outlet.H - hx_inlet.H
+            if dH == 0:
+                raise RuntimeError(
+                    'stirred tank reactor has heating/cooling duty but cannot '
+                    'compute recirculation ratio (zero enthalpy change across '
+                    'heat-exchanger loop; check effluent flow rate, heat '
+                    'capacity, and dT_hx_loop)'
+                )
             recirculation_ratio = reactor_duty / dH # Recirculated flow over net product flow
             hx_inlet.scale(recirculation_ratio)
             hx_outlet.scale(recirculation_ratio)

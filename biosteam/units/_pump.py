@@ -66,6 +66,12 @@ class Pump(Unit):
     Notes
     -----
     Default pump selection and design and cost algorithms are based on [1]_.
+    Automatic selection (``pump_type='Default'``) requires the feed's
+    kinematic viscosity. If viscosity is unavailable (for example, for a
+    pseudo-component without a viscosity model), specify a pump type only
+    if its suitability is known independently. An explicit pump type
+    bypasses automatic selection; it does not add a viscosity correction to
+    the pump efficiency or power estimate.
     
     Examples
     --------
@@ -161,7 +167,9 @@ class Pump(Unit):
         Po = so.P
         Qi = si.F_vol
         mass = si.F_mass
-        nu = si.nu
+        specified_pump_type = self.pump_type
+        if specified_pump_type == 'Default':
+            nu = si.nu
         dP = Po - Pi
         if dP < 1: dP = self.dP_design
         power_ideal = Qi*dP*3.725e-7 # hp
@@ -192,7 +200,7 @@ class Pump(Unit):
                 Design['NPSH'] = NPSH = calculate_NPSH(Pi, si.P_vapor, si.rho)
                 NPSH_satisfied = NPSH > 1.52
             
-            pump_type = self.pump_type
+            pump_type = specified_pump_type
             if pump_type == 'Default':
                 if (15.24 <= head_i <= 3200
                     and nu <= 0.00002

@@ -48,17 +48,8 @@ def test_hot_start_flow_rates():
     assert bottom_flows.shape == (N_stages, N_chemicals)
     assert np.isfinite(bottom_flows).all()
 
-def test_liquid_compositions_and_mass_balance():
-    N_stages, N_chemicals = 3, 2
-    V = np.array([[5.], [5.], [5.]])
-    L = np.array([[5.], [5.], [5.]])
-    K = np.array([[2., 0.5]] * N_stages)
-    feed_flows = np.zeros((N_stages, N_chemicals))
-    feed_flows[1] = [5., 5.]
-    neg_split = -np.ones(N_stages)
-    x = MESH.liquid_compositions(V, L, K, feed_flows, neg_split, neg_split, N_stages)
-    assert x.shape == (N_stages, N_chemicals)
-    assert np.isfinite(x).all()
+def test_bottom_flows_mass_balance():
+    N_stages = 3
     top_flows = np.array([[3., 1.], [2., 1.], [1., 1.]])
     feed_flows = np.array([[0., 0.], [10., 10.], [0., 0.]])
     split = np.ones(N_stages)
@@ -117,7 +108,7 @@ def test_interpolation_utilities():
 if __name__ == '__main__':
     test_solve_block_tridiagonal_matrix()
     test_hot_start_flow_rates()
-    test_liquid_compositions_and_mass_balance()
+    test_bottom_flows_mass_balance()
     test_phase_ratio_departures()
     test_bulk_flow_rates_invalid_specification()
     test_interpolation_utilities()

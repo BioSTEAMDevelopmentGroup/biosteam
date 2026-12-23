@@ -14,20 +14,47 @@ from .design_tools.specification_factors import (
     pressure_vessel_material_factors,
     material_densities_lb_per_ft3
 )
-from ..exceptions import bounds_warning, DesignWarning
-from warnings import warn
+from ..exceptions import bounds_warning
 
 __all__ = ('AuxiliaryPressureVessel',)
 
 class AuxiliaryPressureVessel(Auxiliary):
+    """
+    Create an auxiliary pressure vessel that is designed and costed
+    during initialization.
+    
+    Parameters
+    ----------
+    pressure : float
+        Operating pressure [psi].
+    diameter : float
+        Diameter [ft].
+    length : float
+        Length [ft].
+    T : float
+        Highest operating temperature [K]; sets the maximum allowable stress 
+        and the modulus of elasticity of the vessel material.
+    pressure_units : str, optional
+        Units of measure of the pressure given.
+    length_units : str, optional
+        Units of measure of the diameter and length given.
+    orientation : str, optional
+        'Vertical' or 'Horizontal'. Defaults to 'Vertical'.
+    material : str, optional
+        Vessel material. Defaults to 'Carbon steel'.
+    material_grade : str, optional
+        Grade of the vessel material. Defaults to the first grade available
+        for the vessel material.
+    
+    """
     __slots__ = ()
     _bounds = design.PressureVessel._bounds
     _units = design.PressureVessel._units
     
     def __init__(self, 
-            pressure, diameter, length,
+            pressure, diameter, length, T,
             pressure_units=None, length_units=None, 
-            orientation=None, material=None, 
+            orientation=None, material=None, material_grade=None,
         ):
         super().__init__()
         design_results = self.design_results
@@ -41,12 +68,9 @@ class AuxiliaryPressureVessel(Auxiliary):
         if pressure_units is not None:
             pressure = self.set_design_result('Pressure', pressure_units, pressure)
         rho_M = material_densities_lb_per_ft3[material]
-        if pressure < 14.68:
-            warn('vacuum pressure vessel ASME codes not implemented yet; '
-                 'wall thickness may be inaccurate and stiffening rings may be '
-                 'required', category=DesignWarning)
+        S, M = design.vessel_material_properties(self, material, material_grade, T)
         weight, thickness = design.compute_vessel_weight_and_wall_thickness(
-            pressure, diameter, length, rho_M
+            pressure, diameter, length, rho_M, S=S, M=M
         )
         self.F_M['Platform and ladders'] = 1.
         design_results['Weight'] = weight  # lb
