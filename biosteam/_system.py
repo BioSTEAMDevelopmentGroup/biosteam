@@ -2744,6 +2744,7 @@ class System:
         and reaction phenomena and iteratively solve them."""
         path = self.unit_path
         flag = self.tracking_flag
+        for unit in path: unit._update_phenomena_specifications()
         with self.stage_configuration(aggregated=False) as conf:
             try:
                 conf.solve_nonlinearities()

@@ -19,6 +19,18 @@ The preconcentrator is not included. Stage 0 is the condenser and the last
 stage is the reboiler. Duties and flow rates that are specified scale with 
 the mass of the feed.
 
+Heats of formation of liquid lactic acid and methyl lactate at 298.15 K are
+from combustion calorimetry of the L-enantiomers:
+
+Emel'yanenko, V. N.; Verevkin, S. P.; Schick, C.; Stepurko, E. N.; Roganov,
+G. N.; Georgieva, M. K. The Thermodynamic Properties of S-Lactic Acid.
+Russ. J. Phys. Chem. A 2010, 84, 1491-1497.
+
+Verevkin, S. P.; Emel'yanenko, V. N.; Pimerzin, A. A.; Yermalayeu, A. V.
+How Much Different Are Thermochemical Properties of Enantiomers and Their
+Racemates? Thermochemical Properties of Enantiopure and Racemate of Methyl-
+and Butyl Lactates. J. Chem. Phys. 2018, 149, 054506.
+
 """
 import pytest
 import biosteam as bst
@@ -70,14 +82,21 @@ esterification_catalyst = 0.5 * (pi / 4 * 0.601**2 * weir_height) * 770
 hydrolysis_catalyst = 0.5 * (pi / 4 * 0.413**2 * weir_height) * 770
 
 def set_thermo(simplified=False):
-    # UNIFAC 2.0 activity coefficients with an ideal gas
+    # UNIFAC 2.0 activity coefficients with an ideal gas. The boiling point 
+    # of succinic acid is by the vapor pressure model; the one in the 
+    # databank (507 K) is where it decomposes.
+    SuccinicAcid = tmo.Chemical('SuccinicAcid', Tb=591.25)
+    # Heats of formation of the liquids at 298.15 K [J / mol]. Lactic acid: 
+    # crystal (-700.1 kJ / mol) plus fusion (14.7 kJ / mol), Emel'yanenko et 
+    # al. (2010). Methyl lactate: Verevkin et al. (2018).
+    LacticAcid = tmo.Chemical('LacticAcid', Hf=-685.4e3)
+    MethylLactate = tmo.Chemical('MethylLactate', Hf=-647.3e3)
     if simplified:
         # Ideal mixing energies and no oligomers
-        chemicals = tmo.Chemicals(['Water', 'Methanol', 'LacticAcid', 'MethylLactate', 'SuccinicAcid'])
+        chemicals = tmo.Chemicals(['Water', 'Methanol', LacticAcid, MethylLactate, SuccinicAcid])
         bst.settings.set_thermo(tmo.Thermo(chemicals, Gamma=UNIFAC2ActivityCoefficients))
         return
     Water = tmo.Chemical('Water')
-    LacticAcid = tmo.Chemical('LacticAcid')
     # Pure component properties of the dimer are those of an isomer in the
     # databank; the trimer is a copy. The heat of oligomerization is neglected.
     DilacticAcid = tmo.Chemical('DilacticAcid', search_ID='Dilactic acid')
@@ -87,7 +106,7 @@ def set_thermo(simplified=False):
     TrilacticAcid.UNIFAC.set_group_counts_by_name({'CH3': 3, 'CH': 3, 'OH': 1, 'COOH': 1, 'COO': 2})
     TrilacticAcid.Hf = DilacticAcid.Hf + LacticAcid.Hf - Water.Hf
     chemicals = tmo.Chemicals([
-        Water, 'Methanol', LacticAcid, 'MethylLactate', 'SuccinicAcid',
+        Water, 'Methanol', LacticAcid, MethylLactate, SuccinicAcid,
         DilacticAcid, TrilacticAcid,
     ])
     bst.settings.set_thermo(tmo.Thermo(chemicals, pkg='UNIFAC2'))

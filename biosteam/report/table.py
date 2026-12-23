@@ -209,13 +209,14 @@ def voc_table(
     else:
         return data, table_index, (f'Price [{symbol}/{functional_unit}]', *columns)
 
-def lca_characterization_factor_table(systems):
+def lca_characterization_factor_table(systems, keys=None):
     isa = isinstance
     if isa(systems, bst.System): systems = [systems]
     feed_streams = sum([i.feeds for i in systems], [])
     product_streams = sum([i.products for i in systems], [])
     impact_indicators = bst.settings.impact_indicators
-    keys = tuple(impact_indicators)
+    if isa(keys, str): keys = (keys,)
+    if keys is None: keys = tuple(impact_indicators)
     PowerUtility = bst.PowerUtility
     other_utilities = []
     other_byproducts = []
@@ -236,6 +237,7 @@ def lca_characterization_factor_table(systems):
         set_value('Electricity production', values)
     for sys in systems:
         for key, process_impact_items in sys.process_impact_items.items():
+            if key not in keys: continue
             for item in process_impact_items:
                 if item.name not in process_items: process_items.append(item.name)
                 value = item.inventory() * item.CF
@@ -257,22 +259,22 @@ def lca_characterization_factor_table(systems):
     hus = bst.HeatUtility.sum_by_agent(sum([sys.heat_utilities for sys in systems], []))
     input_heating_agents = sorted(set([
         i.agent.ID for i in hus
-        if i.characterization_factors
+        if any([i.has_impact(k) for k in keys])
         and i.flow * i.duty > 0. and i.flow > 1e-6
     ]))
     input_cooling_agents = sorted(set([
         i.agent.ID for i in hus
-        if i.characterization_factors
+        if any([i.has_impact(k) for k in keys])
         and i.flow * i.duty < 0. and i.flow > 1e-6
     ]))
     output_heating_agents = sorted(set(
         [i.agent.ID for i in hus
-         if i.characterization_factors
+         if any([i.has_impact(k) for k in keys])
          and i.flow * i.duty > 0. and i.flow < -1e-6
     ]))
     output_cooling_agents = sorted(set([
         i.agent.ID for i in hus
-        if i.characterization_factors
+        if any([i.has_impact(k) for k in keys])
         and i.flow * i.duty < 0. and i.flow < -1e-6
     ]))
     index = {j: i for (i, j) in enumerate(feeds + input_heating_agents + input_cooling_agents + other_utilities + coproducts + other_byproducts + output_heating_agents + output_cooling_agents + process_items)}
@@ -295,7 +297,7 @@ def lca_characterization_factor_table(systems):
         for i, value in other_values.items():
             ind = index[i]
             data[ind, col] = value[col]
-    columns = [f'{i} [{j}/kg]' for i, j in impact_indicators.items()]
+    columns = [f'{i} [{impact_indicators[i]}/kg]' for i in keys]
     return pd.DataFrame(data, 
                         index=pd.MultiIndex.from_tuples(table_index),
                         columns=columns)
@@ -327,12 +329,12 @@ def lca_inventory_table(systems, keys=None, items=None, system_names=None):
     for sys in systems:
         electricity_consumption = sys.power_utility.rate * sys.operating_hours
         if electricity_consumption > 0.: 
-            if 'Electricity [kWhr/yr]' not in other_utilities: other_utilities.append('Electricity [kWhr/yr]')
             if any([PowerUtility.get_CF(i, production=False) for i in keys]):
+                if 'Electricity [kWhr/yr]' not in other_utilities: other_utilities.append('Electricity [kWhr/yr]')
                 set_value('Electricity [kWhr/yr]', sys, electricity_consumption)
         elif electricity_consumption < 0.:
-            if 'Electricity [kWhr/yr]' not in other_byproducts: other_byproducts.append('Electricity [kWhr/yr]')
             if any([PowerUtility.get_CF(i, consumption=False) for i in keys]):
+                if 'Electricity [kWhr/yr]' not in other_byproducts: other_byproducts.append('Electricity [kWhr/yr]')
                 set_value('Electricity [kWhr/yr]', sys, -electricity_consumption)
         for key in keys:
             try: process_impact_items = sys.process_impact_items[key]
