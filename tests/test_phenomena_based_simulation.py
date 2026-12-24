@@ -17,6 +17,7 @@ Run this module as a script to print the solution times.
 """
 import biosteam as bst
 import thermosteam as tmo
+import flexsolve as flx
 import numpy as np
 from math import exp
 from time import perf_counter
@@ -739,24 +740,31 @@ def test_reactive_distillation_system():
         assert_allclose(produced, reacted, rtol=1e-3)
 
 def test_reactive_distillation_system_homotopy_continuation():
-    # A phenomena-based system with reactions falls back on homotopy 
-    # continuation when it cannot converge; here the first attempt is 
-    # interrupted
-    sm, _ = simulate(create_reactive_distillation_system, 'sequential modular')
-    iterate = bst.System._iter_run_conditional
-    interrupted = False
-    def interrupt(system, data):
-        nonlocal interrupted
-        if system._iter == 5 and not interrupted:
-            interrupted = True
-            raise RuntimeError('interrupted')
-        return iterate(system, data)
+    # Homotopy continuation is an option for systems with reactive stages
+    homotopies = []
+    continuation = flx.conditional_homotopy_continuation
+    def track(f, *args, **kwargs):
+        def iterate(x, homotopy):
+            homotopies.append(homotopy)
+            return f(x, homotopy)
+        return continuation(iterate, *args, **kwargs)
     
-    bst.System._iter_run_conditional = interrupt
-    try: po, _ = simulate(create_reactive_distillation_system, 'phenomena based')
-    finally: bst.System._iter_run_conditional = iterate
-    assert interrupted
-    assert_agreement(sm, po)
+    def with_homotopy(create_system):
+        def create(algorithm):
+            system = create_system(algorithm)
+            assert not system.homotopy_continuation
+            system.homotopy_continuation = True
+            return system
+        return create
+    
+    flx.conditional_homotopy_continuation = track
+    try: 
+        system, _ = simulate(with_homotopy(create_reactive_distillation_system), 'phenomena based')
+        assert homotopies[0] == 0. and homotopies[-1] == 1.
+    finally: 
+        flx.conditional_homotopy_continuation = continuation
+    sm, _ = simulate(create_reactive_distillation_system, 'sequential modular')
+    assert_agreement(sm, system)
 
 def test_stripper_system():
     sm, po = benchmark('stripper', create_stripper_system)

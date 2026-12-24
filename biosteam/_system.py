@@ -109,7 +109,8 @@ class Configuration:
                  'material_errors',
                  'material_flows',
                  'material_containers',
-                 'reactive_chemicals')
+                 'reactive_chemicals',
+                 'tear_index')
     
     def __init__(self, path, stages, streams, stream_ref, connections, 
                  aggregated, material_relaxation_factor, energy_relaxation_factor):
@@ -128,6 +129,20 @@ class Configuration:
             (np.atleast_2d(np.array(i.stoichiometry, float)) != 0).any(axis=0)
             for i in reactions
         ], axis=0) if reactions else None
+    
+    def get_phenomena_tear_parameters(self):
+        """Return an array with the tear parameters of all stages."""
+        parameters = [i._get_phenomena_tear_parameters() for i in self.stages]
+        # Parameters of stage i go from tear_index[i] to tear_index[i + 1]
+        self.tear_index = np.cumsum([0, *[i.size for i in parameters]])
+        return np.concatenate(parameters)
+    
+    def set_phenomena_tear_parameters(self, parameters):
+        """Set the tear parameters of all stages."""
+        index = self.tear_index
+        for i, stage in enumerate(self.stages): 
+            stage._set_phenomena_tear_parameters(parameters[index[i]:index[i + 1]])
+        for stage in self.stages: stage._update_auxiliaries()
     
     def get_composition_sensitive_flows(self):
         streams = []
@@ -289,8 +304,7 @@ class Configuration:
                 values = relaxation_factors * old_values + (1 - relaxation_factors) * values
             values[values < 0] = 0
             for mol, value in zip(containers, values): mol[:] = value
-        for stage in stages: 
-            if hasattr(stage, '_update_auxiliaries'): stage._update_auxiliaries()
+        for stage in stages: stage._update_auxiliaries()
         if full_output:
             return containers, values
         else:
@@ -837,6 +851,10 @@ class System:
         '_recycle',
         '_N_runs',
         '_method',
+        'method_options',
+        'homotopy_continuation',
+        'homotopy_continuation_steps',
+        'homotopy_schedule',
         '_algorithm',
         '_mol_error',
         '_T_error',
@@ -852,6 +870,7 @@ class System:
         '_shared_facilities',
         '_has_parent',
         'maxtime',
+        '_first_run_time',
         'maxiter',
         'molar_tolerance',
         'relative_molar_tolerance',
@@ -942,15 +961,6 @@ class System:
     
     #: Whether to raise a RuntimeError when system doesn't converge
     strict_convergence: bool = True
-
-    #: [int] Number of steps in homotopy continuation, which phenomena-based
-    #: systems with reactions fall back on when they cannot converge. 
-    #: Reaction flows go from those of a sequential run to the reaction rates.
-    homotopy_continuation_steps: int = 15
-    
-    #: [str] Schedule of the fraction of the reaction rate in homotopy
-    #: continuation (see flexsolve.homotopy_schedules).
-    homotopy_schedule: str = 'quadratic'
 
     #: [float|None] Wall-clock limit (seconds) for a single dynamic integration.
     #: A stiff solve on a corrupted/singular state can otherwise reduce its step
@@ -1144,11 +1154,26 @@ class System:
         
         self.method = self.default_methods[self.algorithm] if method is None else method
         
+        #: Whether to use homotopy continuation in phenomena-based simulation.
+        #: Reaction flows go from those of a sequential run to the reaction 
+        #: rates. Systems without reactive stages ignore this option.
+        self.homotopy_continuation: bool = False
+        
+        #: Number of steps in homotopy continuation.
+        self.homotopy_continuation_steps: int = 15
+        
+        #: Schedule of the fraction of the reaction rate in homotopy
+        #: continuation (see flexsolve.homotopy_schedules).
+        self.homotopy_schedule: str = 'quadratic'
+        
         #: Maximum number of iterations.
         self.maxiter: int = self.default_maxiter if maxiter is None else maxiter
 
         #: Maximum simulation time [s].
         self.maxtime: float|None = maxtime
+
+        # Time at the end of the first run when tracking [s].
+        self._first_run_time: float = 0.
 
         #: Molar tolerance [kmol/hr].
         self.molar_tolerance: float = self.default_molar_tolerance if molar_tolerance is None else molar_tolerance
@@ -1223,7 +1248,9 @@ class System:
         algorithm = self._algorithm
         method = self._method
         for i in subsystems: i._algorithm = algorithm
-        for i in subsystems: i._method = method
+        for i in subsystems: 
+            i._method = method
+            i.method_options = self.method_options
 
     @property
     def responses(self):
@@ -1377,6 +1404,7 @@ class System:
             self.set_tolerance(
                 algorithm=self._algorithm,
                 method=self._method,
+                method_options=self.method_options,
                 mol=self.molar_tolerance,
                 rmol=self.relative_molar_tolerance,
                 T=self.temperature_tolerance,
@@ -1493,7 +1521,8 @@ class System:
                       subsystems: bool=False, maxiter: Optional[int]=None, 
                       subfactor: Optional[float]=None, method: Optional[str]=None,
                       algorithm: Optional[str]=None,
-                      maxtime:Optional[float]=None):
+                      maxtime:Optional[float]=None,
+                      method_options: Optional[dict]=None):
         """
         Set the convergence tolerance and convergence method of the system.
 
@@ -1518,7 +1547,11 @@ class System:
         algorithm :
             Convergence algorithm.
         maxtime :
-            Maximum convergence time [s].
+            Maximum convergence time [s]. When tracking convergence, 
+            time starts after the first run.
+        method_options :
+            Options passed to the solver of the numerical method (e.g., 
+            `{'memory': 30}` for 'anderson').
         
         """
         if mol is not None: self.molar_tolerance = float(mol)
@@ -1527,14 +1560,15 @@ class System:
         if rT is not None: self.relative_temperature_tolerance = float(rT)
         if maxiter is not None: self.maxiter = int(maxiter)
         if method is not None: self.method = method
+        if method_options is not None: self.method_options = method_options
         if algorithm is not None: self.algorithm = algorithm
         if maxtime is not None: self.maxtime = maxtime
         if subsystems:
             if subfactor:
                 for i in self.subsystems: i.set_tolerance(*[(i * subfactor if i else i) for i in (mol, rmol, T, rT)],
-                                                          subsystems, maxiter, subfactor, method, algorithm, maxtime)
+                                                          subsystems, maxiter, subfactor, method, algorithm, maxtime, method_options)
             else:
-                for i in self.subsystems: i.set_tolerance(mol, rmol, T, rT, subsystems, maxiter, subfactor, method, algorithm, maxtime)
+                for i in self.subsystems: i.set_tolerance(mol, rmol, T, rT, subsystems, maxiter, subfactor, method, algorithm, maxtime, method_options)
 
     ins = MockSystem.ins
     outs = MockSystem.outs
@@ -2172,6 +2206,8 @@ class System:
         method = method.lower().replace('-', '').replace('_', '').replace(' ', '')
         if method in self.available_methods:
             self._method = method
+            #: Options passed to the solver; these reset when the method is set.
+            self.method_options = {}
         else:
             raise AttributeError(
                 f"method '{method}' not available; only "
@@ -2546,6 +2582,9 @@ class System:
         self._T_error = T_error = T_errors.max()
         self._rT_error = rT_error = (T_errors / T).max()
         self._iter += 1
+        if self._iter == 1 and self.maxtime:
+            # Tracked profiles begin after the first run; so does the time limit
+            self._first_run_time = self.timer.elapsed_time if self.tracking_flag else 0.
         not_converged = not (
             (mol_error < self.molar_tolerance
              or rmol_error < self.relative_molar_tolerance)
@@ -2563,7 +2602,7 @@ class System:
             ).all()
         if not_converged:
             if (self._iter >= self.maxiter
-                or (self.maxtime and self.timer.elapsed_time > self.maxtime)): 
+                or (self.maxtime and self.timer.elapsed_time - self._first_run_time > self.maxtime)): 
                 if self.strict_convergence: 
                     raise RuntimeError(f'{repr(self)} could not converge' + self._error_info())
                 else: 
@@ -3173,6 +3212,7 @@ class System:
         """Solve the system recycle iteratively."""
         self._reset_iter()
         solver, conditional, kwargs = self.available_methods[self._method]
+        kwargs = {**kwargs, **self.method_options}
         data = self._get_recycle_data()
         f = self._iter_run_conditional if conditional else self._iter_run
         if not (conditional and self.algorithm == 'Phenomena based'):
@@ -3185,69 +3225,47 @@ class System:
             except Converged: pass
             return
         
-        # After a sequential run, phenomena-based systems iterate on the 
-        # material flows and temperatures of all streams and on the 
-        # conversions of all reactions
+        # Phenomena-based systems iterate on tear parameters after a sequential run
+        data, not_converged = f(data)
+        if not not_converged: return
+        conf = self.stage_configuration(aggregated=False)
+        def iterate(x):
+            conf.set_phenomena_tear_parameters(x)
+            data, not_converged = f(self._get_recycle_data())
+            return conf.get_phenomena_tear_parameters(), not_converged
+        
+        if 'lb' in kwargs: kwargs['lb'] = -np.inf # Not all tear parameters are positive
         reactive_stages = [
             j for i in self.stages
             if isinstance(j:=getattr(i, 'partition', i), (bst.PhasePartition, bst.ReactivePhaseStage))
             and j.reaction
         ]
-        initial_data = data.copy()
-        data, not_converged = f(data)
-        if not not_converged: return
-        conf = self.stage_configuration(aggregated=False)
-        streams = conf.streams
-        N_flows = sum([i.size for i in conf.material_containers])
-        N_conversions = sum([len(i.conversion) for i in reactive_stages])
-        def get_variables():
-            return np.hstack([
-                SparseArray.from_rows(conf.material_containers).to_array().ravel(),
-                [i.T for i in streams],
-                *[np.array(i.conversion, float) for i in reactive_stages],
-            ])
+        if not (self.homotopy_continuation and reactive_stages):
+            solver(iterate, conf.get_phenomena_tear_parameters(), **kwargs)
+            return
         
-        def iterate(x):
-            index = 0
-            for i in conf.material_containers:
-                i[:] = x[index:(index:=index + i.size)]
-            for i in streams:
-                i.T = x[index]
-                index += 1
-            for i in reactive_stages:
-                i.conversion[:] = x[index:(index:=index + len(i.conversion))]
-            data, not_converged = f(self._get_recycle_data())
-            return get_variables(), not_converged
+        # Reaction flows are brought in gradually from those of the sequential run
+        iterations = 0
+        for i in reactive_stages: i.hot_start_conversion = i.conversion.copy()
+        def iterate_at_homotopy(x, homotopy):
+            nonlocal iterations
+            if reactive_stages[0].conversion_homotopy != homotopy:
+                for i in reactive_stages: i.conversion_homotopy = homotopy
+                iterations += self._iter - 1
+                self._iter = 1 # The iteration limit is for each step
+            return iterate(x)
         
-        if 'lb' in kwargs: 
-            # Flows and temperatures are not negative, but conversions of reactants are
-            lb = np.zeros(N_flows + len(streams) + N_conversions)
-            if N_conversions: lb[-N_conversions:] = -np.inf
-            kwargs = {**kwargs, 'lb': lb}
-        try: 
-            solver(iterate, get_variables(), **kwargs)
-        except Exception:
-            if not reactive_stages: raise
-            # Reaction flows are brought in gradually from those of a sequential run
-            self._iter = 0
-            f(initial_data)
-            for i in reactive_stages: i.hot_start_conversion = i.conversion.copy()
-            def iterate_at_homotopy(x, homotopy):
-                if reactive_stages[0].conversion_homotopy != homotopy:
-                    for i in reactive_stages: i.conversion_homotopy = homotopy
-                    self._iter = 1 # Each step has its own iterations
-                return iterate(x)
-            
-            steps = self.homotopy_continuation_steps
-            try:
-                flx.conditional_homotopy_continuation(
-                    iterate_at_homotopy, get_variables(), solver, steps=steps, 
-                    schedule=self.homotopy_schedule,
-                    maxstep=1. / (steps - 1), # Longer steps may be accepted without being solved
-                    **kwargs
-                )
-            finally:
-                for i in reactive_stages: i.conversion_homotopy = 1.
+        steps = self.homotopy_continuation_steps
+        try:
+            flx.conditional_homotopy_continuation(
+                iterate_at_homotopy, conf.get_phenomena_tear_parameters(), solver, steps=steps, 
+                schedule=self.homotopy_schedule,
+                maxstep=1. / (steps - 1), # Longer steps may be accepted without being solved
+                **kwargs
+            )
+        finally:
+            for i in reactive_stages: i.conversion_homotopy = 1.
+            self._iter += iterations
 
     def get_recycle_data(self):
         """

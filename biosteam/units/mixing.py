@@ -137,6 +137,19 @@ class Mixer(Unit):
     
     def _update_nonlinearities(self): self._run()
     
+    def _get_phenomena_tear_parameters(self):
+        if self.outs[0].phases == ('g', 'l'): return super()._get_phenomena_tear_parameters()
+        # The outlet is given by the inlets, which are given by other units 
+        # unless they are feeds with material balances
+        return np.array([i.mol.to_array() for i in self.ins if i.material_equations]).ravel()
+    
+    def _set_phenomena_tear_parameters(self, parameters):
+        if self.outs[0].phases == ('g', 'l'): return super()._set_phenomena_tear_parameters(parameters)
+        N = self.chemicals.size
+        index = 0
+        for i in self.ins:
+            if i.material_equations: i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
+    
     def _update_energy_coefficient(self, stream, coefficients):
         if self.outs[0].phases != ('g', 'l'):
             C = stream.C

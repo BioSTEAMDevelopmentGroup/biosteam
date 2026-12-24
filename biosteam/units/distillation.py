@@ -2982,6 +2982,9 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             # is distributed so that it cannot divide by zero near flooding
             hL = Phi_e * hw + CL * (qL / Lw) ** b * Phi_e ** (1 - b)
             partition.liquid_holdup_volume = hL * area * 0.00236155 # m3 
+        if self.diameter is None and any([partitions[i].uses_liquid_holdup for i in self.stage_reactions]):
+            # The diameter depends on all stages
+            for i in partitions: i.uses_liquid_holdup = True
        
     def estimate_diameter(self): # ft
         diameters = []

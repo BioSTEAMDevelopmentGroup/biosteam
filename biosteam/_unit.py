@@ -993,6 +993,28 @@ class Unit:
         else:
             return f"{self.owner.node_tag}.{self.ID}"
         
+    def _get_phenomena_tear_streams(self):
+        # Flow rates of feeds with material balances change with the system
+        return [i for i in self.flat_ins if i.material_equations] + list(self.flat_outs)
+    
+    def _get_phenomena_tear_parameters(self):
+        """
+        Return an array of all values from this unit that the next 
+        phenomena-based iteration depends on.
+        """
+        flows = [i.mol.to_array() for i in self._get_phenomena_tear_streams()]
+        return np.hstack([*flows, [i.T for i in self.flat_outs]])
+    
+    def _set_phenomena_tear_parameters(self, parameters):
+        """Set the values given by `_get_phenomena_tear_parameters`."""
+        N = self.chemicals.size
+        index = 0
+        for i in self._get_phenomena_tear_streams():
+            i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
+        for i, T in zip(self.flat_outs, parameters[index:]): i.T = T
+    
+    def _update_auxiliaries(self): pass
+    
     def _update_nonlinearities(self):
         """
         Update phenomenological variables for phenomena-based simulation.
@@ -1767,7 +1789,7 @@ class Unit:
             args: Optional[tuple]=(),
             impacted_units: Optional[tuple[Unit, ...]]=None,
             prioritize: Optional[bool]=None,
-            phenomena: Optional[bool]=None,
+            phenomena: bool=False,
         ):
         """
         Add a specification.
@@ -1808,7 +1830,7 @@ class Unit:
         """
         if not f: return lambda f: self.add_specification(f, run, args, impacted_units, prioritize, phenomena)
         if not callable(f): raise ValueError('specification must be callable')
-        self._specifications.append(ProcessSpecification(f, args, impacted_units, bool(phenomena)))
+        self._specifications.append(ProcessSpecification(f, args, impacted_units, phenomena))
         if run is not None: self.run_after_specifications = run
         if prioritize is not None: self.prioritize = prioritize
         return f

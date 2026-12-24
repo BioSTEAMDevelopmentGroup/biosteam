@@ -1354,6 +1354,17 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
         else:
             return []
     
+    def _get_phenomena_tear_parameters(self):
+        parameters = super()._get_phenomena_tear_parameters()
+        parameters = np.append(parameters, self.conversion)
+        return parameters
+    
+    def _set_phenomena_tear_parameters(self, parameters):
+        N = len(self.conversion)
+        self.conversion[:] = parameters[-N:]
+        parameters = parameters[:-N]
+        super()._set_phenomena_tear_parameters(parameters)
+    
     def _update_nonlinearities(self):
         f = PhasePartition.conversion_relaxation_factor
         old = self.conversion
@@ -1994,14 +2005,12 @@ class StageEquilibrium(Unit):
             # outs - ins + consumed / liquid * liquid outs = fresh + produced
             conversion = self.partition.conversion
             liquid = self.partition.outs[1].mol.to_array()
-            consumed = (conversion < 0) & (liquid > 0)
             predetermined_flow = sum([i.F_mol for i in fresh_inlets])
             rhs = predetermined_flow + conversion[conversion > 0].sum()
             for i in self.outs: eq_overall[i, 'F_mol'] = 1
-            if consumed.any():
-                liquid_coefficient = 1 - conversion[consumed].sum() / liquid.sum()
-                eq_overall[bottom, 'F_mol'] = liquid_coefficient
-                if bottom_side_draw: eq_overall[bottom_side_draw, 'F_mol'] = liquid_coefficient
+            liquid_coefficient = 1 - conversion[conversion < 0].sum() / liquid.sum()
+            eq_overall[bottom, 'F_mol'] = liquid_coefficient
+            if bottom_side_draw: eq_overall[bottom_side_draw, 'F_mol'] = liquid_coefficient
             for i in process_inlets: eq_overall[i, 'F_mol'] = -1
             equations.append(
                 (eq_overall, rhs)
@@ -2139,7 +2148,7 @@ class StageEquilibrium(Unit):
             # outs - ins + consumed / liquid * liquid outs = fresh + produced
             conversion = self.partition.conversion
             liquid = self.partition.outs[1].mol.to_array()
-            consumed = (conversion < 0) & (liquid > 0)
+            consumed = conversion < 0
             liquid_coefficients = ones.copy()
             liquid_coefficients[consumed] -= conversion[consumed] / liquid[consumed]
             predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
@@ -2244,6 +2253,55 @@ class StageEquilibrium(Unit):
         mixer = self.mixer
         mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
         self.partition._run_decoupled_B()
+    
+    def _get_phenomena_tear_streams(self):
+        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_streams()
+        partition = self.partition
+        top, bottom, *_ = self.outs
+        streams = [i for i in self.ins if i.material_equations]
+        # The bubble point of the liquid gives the temperature, the partition 
+        # coefficients, and the composition of the vapor
+        streams.append(bottom)
+        if self.bottom_split: streams.append(self.bottom_side_draw)
+        # The flow rates of the vapor are only needed for specifications on 
+        # the flow rates of the phases, reaction rates that depend on the 
+        # liquid holdup, other units, and chemicals not in equilibrium
+        if (self.specified_variable in ('F', 'X', 'Y', 'T')
+            or partition.uses_liquid_holdup
+            or top.sink and top.sink.owner is not self.owner
+            or any([i.ID not in partition.IDs for i in top.available_chemicals])):
+            streams.append(top)
+            if self.top_split: streams.append(self.top_side_draw)
+        return streams
+    
+    def _get_phenomena_tear_parameters(self):
+        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_parameters()
+        partition = self.partition
+        parameters = [i.mol.to_array() for i in self._get_phenomena_tear_streams()]
+        # Relaxed variables depend on their last value
+        if self.reaction:
+            parameters.append(partition.conversion)
+        if partition.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
+            parameters.append(partition.B)
+        if partition.T_relaxation_factor and self.specified_variable != 'T': 
+            parameters.append(partition.T)
+        return np.hstack(parameters)
+    
+    def _set_phenomena_tear_parameters(self, parameters):
+        if self.phases != ('g', 'l'): return super()._set_phenomena_tear_parameters(parameters)
+        partition = self.partition
+        N = self.chemicals.size
+        index = 0
+        for i in self._get_phenomena_tear_streams():
+            i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
+        if self.reaction:
+            N = len(partition.conversion)
+            partition.conversion[:] = parameters[index:(index:=index + N)]
+        if partition.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
+            partition.B = parameters[index]
+            index += 1
+        if partition.T_relaxation_factor and self.specified_variable != 'T': 
+            partition.T = parameters[index]
     
     def _update_nonlinearities(self):
         self._update_equilibrium_variables()
@@ -2457,6 +2515,15 @@ class PhasePartition(Unit):
         return self._K_model
         
     _equilibrium_point = None
+    uses_liquid_holdup = False # Whether the reaction rate depends on the liquid holdup
+    
+    @property
+    def liquid_holdup_volume(self):
+        self.uses_liquid_holdup = True
+        return self._liquid_holdup_volume
+    @liquid_holdup_volume.setter
+    def liquid_holdup_volume(self, volume):
+        self._liquid_holdup_volume = volume
     
     def _K_vlle(self, y, x, T, P):
         # K with respect to the overall composition of both liquids, x
@@ -2676,8 +2743,8 @@ class PhasePartition(Unit):
             self._run_vle(update=False)
             for i in self.outs: i.T = self.T
         else:
-            purity_specified = var == 'X' or var == 'Y'
-            if purity_specified or var == 'F':
+            flows_specified = var in ('F', 'X', 'Y')
+            if flows_specified:
                 top_flows = top.mol.to_array()
                 bottom_flows = bottom.mol.to_array()
                 if self.wt:
@@ -2708,7 +2775,7 @@ class PhasePartition(Unit):
                 # depend on the flow rates.
                 absent = [n for n, i in enumerate(self.IDs) if i not in IDs]
                 self.K[absent] = self.K_model(self.y, self.x, p.T, top.P)[absent]
-            if purity_specified or var == 'F':
+            if flows_specified:
                 if var == 'F':
                     # The bottom phase is a fraction of the feed
                     specified = self.F * (self._bulk_feed_wt if self.wt else self._bulk_feed)
@@ -2724,10 +2791,8 @@ class PhasePartition(Unit):
                 else:
                     MW_ratio = 1.
                 # The other phase is the rest of the stage (total balance)
-                fraction = specified / (top_flows.sum() + bottom_flows.sum())
-                # The phase ratio is bounded like that of a flash, 1e-6 to 1e6
-                phi = min(max(fraction if var == 'Y' else 1. - fraction, 1e-6 / (1. + 1e-6)), 1e6 / (1. + 1e6))
-                self._update_B(MW_ratio * phi / (1. - phi))
+                other = top_flows.sum() + bottom_flows.sum() - specified
+                self._update_B(MW_ratio * (specified / other if var == 'Y' else other / specified))
     
     def _run_decoupled_reaction(self, P=None, relaxation_factor=None):
         # Always assumes liquid phase reaction (for now)
