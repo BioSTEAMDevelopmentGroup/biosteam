@@ -1214,6 +1214,16 @@ class SinglePhaseStage(Unit):
     def _update_variable(self, variable, value):
         self.outs[0].T = value
         
+    def get_output_phenomena_variables(self, phenomena):
+        if phenomena == 'material':
+            return ('flows',) if self._get_independent_streams() else ()
+        elif phenomena == 'energy':
+            return ('T',) if self.specified_variable == 'Q' else ()
+        elif phenomena == 'nonlinearities':
+            return ()
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+        
     def _update_nonlinearities(self): pass
     
     @property
@@ -1364,6 +1374,16 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
         self.conversion[:] = parameters[-N:]
         parameters = parameters[:-N]
         super()._set_phenomena_tear_parameters(parameters)
+    
+    def _get_phenomena_variable(self, name):
+        if name == 'conversion': return self.conversion.to_array()
+        return super()._get_phenomena_variable(name)
+    
+    def _set_phenomena_variable(self, name, value):
+        if name == 'conversion':
+            self.conversion[:] = value
+        else:
+            super()._set_phenomena_variable(name, value)
     
     def _update_nonlinearities(self):
         f = PhasePartition.conversion_relaxation_factor
@@ -2303,6 +2323,89 @@ class StageEquilibrium(Unit):
         if partition.T_relaxation_factor and self.specified_variable != 'T': 
             partition.T = parameters[index]
     
+    def get_output_phenomena_variables(self, phenomena):
+        """
+        Return the names of the variables solved by the equations of a 
+        phenomena in phenomena-based simulation.
+        
+        Parameters
+        ----------
+        phenomena : str
+            Can be 'nonlinearities', 'energy', or 'material'.
+        
+        Notes
+        -----
+        The nonlinearities give the partition coefficients, K, and the 
+        conversion of reactive stages. The temperature, T, and the phase 
+        ratio, B, depend on the phases:
+        
+        * Vapor-liquid: T is given by the nonlinearities (bubble point). B is 
+          given by the energy balance if Q is specified. Otherwise, it is given
+          by the nonlinearities.
+        
+        * Liquid-liquid: B is given by the nonlinearities. T is given by the 
+          energy balance.
+        
+        Specified values are not variables.
+        
+        With only one phase (B is 0 or infinity), neither K nor B are 
+        variables. The composition of the vapor is not a variable either; it 
+        follows from K and the composition of the liquid.
+        
+        """
+        if phenomena == 'material': return ('flows',)
+        specified_variable = self.specified_variable
+        VLE = self.phases == ('g', 'l')
+        if phenomena == 'energy':
+            if specified_variable != 'Q': return ()
+            return ('B',) if VLE else ('T',)
+        elif phenomena == 'nonlinearities':
+            names = []
+            if VLE and specified_variable != 'T': names.append('T')
+            if self.B not in (0, inf):
+                partition_data = self.partition.partition_data
+                if not (partition_data and 'K' in partition_data): names.append('K')
+                if specified_variable != 'B' and not (VLE and specified_variable == 'Q'): names.append('B')
+            if self.reaction: names.append('conversion')
+            return tuple(names)
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_phenomena_variable(self, name):
+        partition = self.partition
+        if name == 'K':
+            # Chemicals without flow have no effect
+            return np.array(self.K)[partition.outs[1].imol[partition.IDs] != 0]
+        elif name == 'B':
+            return self.B
+        elif name == 'T':
+            return self.T
+        elif name == 'conversion':
+            return np.array(partition.conversion, float)
+        else:
+            return super()._get_phenomena_variable(name)
+    
+    def _set_phenomena_variable(self, name, value):
+        partition = self.partition
+        if name == 'K':
+            self.K[partition.outs[1].imol[partition.IDs] != 0] = value
+        elif name == 'B':
+            self.B = value.item()
+        elif name == 'conversion':
+            partition.conversion[:] = value
+        else:
+            super()._set_phenomena_variable(name, value)
+    
+    def _update_dependent_variables(self):
+        if self.phases != ('g', 'l') or self.B in (0, inf): return
+        # The vapor is in equilibrium with the liquid, y = K * x
+        partition = self.partition
+        IDs = partition.IDs
+        y = self.K * partition.outs[1].imol[IDs]
+        y /= y.sum()
+        for i in self.outs:
+            if i.phase == 'g': i.imol[IDs] = y * i.imol[IDs].sum()
+    
     def _update_nonlinearities(self):
         self._update_equilibrium_variables()
         self._update_reaction_conversion()
@@ -2793,6 +2896,10 @@ class PhasePartition(Unit):
                 # The other phase is the rest of the stage (total balance)
                 other = top_flows.sum() + bottom_flows.sum() - specified
                 self._update_B(MW_ratio * (specified / other if var == 'Y' else other / specified))
+            elif var == 'W':
+                # The phase ratio by mol follows that specified by weight
+                MW = self.chemicals.MW[self.chemicals.indices(IDs)]
+                self.B = self.W * (p.x * MW).sum() / (p.y * MW).sum()
     
     def _run_decoupled_reaction(self, P=None, relaxation_factor=None):
         # Always assumes liquid phase reaction (for now)

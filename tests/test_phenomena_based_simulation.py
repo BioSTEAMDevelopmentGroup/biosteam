@@ -645,6 +645,40 @@ def create_stripper_system(algorithm):
     )
     return bst.System.from_units('stripper_system', units=[stripper], algorithm=algorithm)
 
+def create_quench_system(algorithm):
+    # A hot vapor is quenched to two phases with cold water and the liquid 
+    # recycled from a flash
+    bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+    vapor = bst.Stream('vapor', Water=60, Ethanol=40, phase='g', T=400)
+    water = bst.Stream('water', Water=50, T=300)
+    recycle = bst.Stream('recycle')
+    mixer = bst.Mixer('mixer', ins=(vapor, water, recycle), rigorous=True)
+    flash = bst.StageEquilibrium(
+        'flash', ins=mixer-0, outs=('overhead', ''), phases=('g', 'l'), B=1,
+    )
+    separator = bst.Separator(
+        'separator', ins=flash-1, outs=(recycle, 'bottoms'), split=0.3,
+    )
+    return bst.System.from_units('quench', [mixer, flash, separator], algorithm=algorithm)
+
+def create_rectification_by_weight_system(algorithm):
+    # Rectification of ethanol; the reflux and boilup are by weight
+    bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+    beer = bst.Stream('beer', phase='g', T=386.16, P=212782, Water=1403, Ethanol=545.7)
+    recycle = bst.Stream('recycle')
+    rectifier = bst.MESHDistillation(
+        'rectifier', ins=(beer, recycle), LHK=('Ethanol', 'Water'), P=212782,
+        N_stages=10, feed_stages=(6, 6), reflux=2.42, boilup=0.4036, 
+        specifications_by_weight=True, use_cache=True,
+    )
+    molecular_sieve = bst.Separator(
+        'molecular_sieve', ins=rectifier-0, outs=(recycle, 'ethanol'),
+        split=dict(Ethanol=0.16, Water=0.92), T=115 + 273.15,
+    )
+    return bst.System.from_units(
+        'rectification_by_weight', [rectifier, molecular_sieve], algorithm=algorithm
+    )
+
 # %% Agreement between algorithms and solution time
 
 def simulate(create_system, algorithm, **kwargs):
@@ -766,6 +800,17 @@ def test_reactive_distillation_system_homotopy_continuation():
     sm, _ = simulate(create_reactive_distillation_system, 'sequential modular')
     assert_agreement(sm, system)
 
+def test_quench_system():
+    sm, po = benchmark('quench', create_quench_system)
+    for system in (sm, po): 
+        assert system.flowsheet.unit.mixer.outs[0].phases == ('g', 'l')
+
+def test_rectification_by_weight_system():
+    sm, po = benchmark('rectification by weight', create_rectification_by_weight_system)
+    MW = po.units[0].chemicals.MW
+    top, bottom = po.flowsheet.unit.rectifier.stages[-1].partition.outs
+    assert_allclose((top.mol * MW).sum() / (bottom.mol * MW).sum(), 0.4036, rtol=1e-4)
+
 def test_stripper_system():
     sm, po = benchmark('stripper', create_stripper_system)
     po.run_phenomena() # Without recycle, it does not run in the simulation
@@ -789,6 +834,8 @@ if __name__ == '__main__':
     test_haber_bosch_ideal_system()
     test_reactive_distillation_system()
     test_reactive_distillation_system_homotopy_continuation()
+    test_quench_system()
+    test_rectification_by_weight_system()
     test_stripper_system()
     print(f"{'Flowsheet':<30}{'Sequential modular':>22}{'Phenomena based':>22}")
     for name, times in solution_times.items():

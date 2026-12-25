@@ -770,6 +770,26 @@ class Distillation(Unit, isabstract=True):
         self.condenser.T = self.condensate.T = condenser_distillate.T = distillate.T = p.T
         self.condenser.P = self.condensate.P = condenser_distillate.P = distillate.P = p.P
         
+    def get_output_phenomena_variables(self, phenomena):
+        if phenomena == 'material':
+            return ('flows',)
+        elif phenomena == 'energy':
+            return ()
+        elif phenomena == 'nonlinearities':
+            return ('distillate_recoveries',)
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_phenomena_variable(self, name):
+        if name == 'distillate_recoveries': return self._distillate_recoveries
+        return super()._get_phenomena_variable(name)
+    
+    def _set_phenomena_variable(self, name, value):
+        if name == 'distillate_recoveries': 
+            self._distillate_recoveries = value
+        else:
+            super()._set_phenomena_variable(name, value)
+    
     def _setup(self):
         super()._setup()
         distillate, bottoms_product = self.outs

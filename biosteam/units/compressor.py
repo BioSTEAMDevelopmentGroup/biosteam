@@ -19,18 +19,18 @@ References
 .. [1] Seider, W. D., Lewin,  D. R., Seader, J. D., Widagdo, S., Gani, R.,
     & Ng, M. K. (2017). Product and Process Design Principles. Wiley.
     Cost Accounting and Capital Cost Estimation (Chapter 16)
-.. [2] Sinnott, R. and Towler, G (2019). "Chemical Engineering Design: SI Edition (Chemical Engineering Series)". 6th Edition. Butterworth-Heinemann.
-.. [3] Schultz, J. (1962). "The Polytropic Analysis of Centrifugal Compressors". J. Eng. Power., 84(1): 69-82 (14 pages)
-.. [4] Hundseid, O., Bakken, L. E. and Helde, T. (2006). “A Revised Compressor Polytropic Performance Analysis,” Proceedings of ASME GT2006, Paper Number 91033, ASME Turbo Expo 2006.
+.. [2] Schultz, J. (1962). "The Polytropic Analysis of Centrifugal Compressors". J. Eng. Power., 84(1): 69-82 (14 pages)
+.. [3] Hundseid, O., Bakken, L. E. and Helde, T. (2006). “A Revised Compressor Polytropic Performance Analysis,” Proceedings of ASME GT2006, Paper Number 91033, ASME Turbo Expo 2006.
 
 """
 import biosteam as bst
 import numpy as np
 from warnings import warn
-from math import log, exp, ceil
+from math import log, exp, ceil, inf
 from typing import NamedTuple, Tuple, Callable, Dict
 from thermosteam.constants import R
 from .heat_exchange import HX
+from .design_tools.mechanical import motor_efficiency
 from ..utils import list_available_names
 from ..exceptions import DesignWarning, bounds_warning
 from .. import Unit
@@ -54,9 +54,10 @@ class CompressorCostAlgorithm(NamedTuple):
     hp_bounds: Tuple[float, float] #: Horse power per machine (not a hard limit for costing, but included here for completion)
     acfm_bounds: Tuple[float, float] #: Actual cubic feet per minute (hard limit for parallel units)
     cost: Callable #: function(horse_power) -> Baseline purchase cost
-    efficiencies: Dict[str, float] #: Heuristic efficiencies at 1,000 hp.
-    driver: float #: Default driver (e.g., electric motor, steam turbine or gas turbine).
+    efficiencies: Dict[str, float] #: Heuristic efficiencies of turbine drivers at 1,000 hp.
+    driver: str #: Default driver (e.g., electric motor, steam turbine or gas turbine).
     CE: float #: Chemical engineering price cost index.
+    pr_max: float = inf #: Maximum compression ratio (to autodetermine compressor type and issue warning)
 
 
 class Compressor(Unit, isabstract=True):
@@ -64,6 +65,19 @@ class Compressor(Unit, isabstract=True):
     Abstract class for compressors that includes design and costing. Child classes
     should implement the `_run` method for mass and energy balances. Preliminary 
     design and costing is estimated according to [1]_.
+    
+    Notes
+    -----
+    If the compressor type is not given, a blower is selected for compression 
+    ratios up to 2 and outlet pressures under 30 psig (Heuristic 34 in [1]_). 
+    Centrifugal blowers are preferred over lobe blowers because they are more 
+    efficient (70 - 80% vs. 50 - 70%) and less expensive, but they require an 
+    inlet flow of at least 100 ft3/min. For higher compression ratios or pressures, 
+    a screw, centrifugal, or reciprocating compressor is selected based on the 
+    outlet pressure.
+    
+    The efficiency of electric motors is a function of the brake power 
+    (Eq. 16.18 in [1]_).
     
     """
     _graphics = compressor_graphics
@@ -75,13 +89,38 @@ class Compressor(Unit, isabstract=True):
     }
     #: dict[str, CompressorCostAlgorithm] Cost algorithms by compressor type.
     baseline_cost_algorithms = { 
+        'Centrifugal blower': CompressorCostAlgorithm( # Eq. 16.32
+                psig_max=30.,
+                acfm_bounds=(100., 5e4),
+                hp_bounds=(5., 1e3),
+                cost=lambda Pc: exp(7.0187 + 0.79 * log(Pc)),
+                efficiencies={
+                    'Steam turbine': 0.65,
+                    'Gas turbine': 0.35,
+                },
+                driver='Electric motor',
+                CE=567,
+                pr_max=2.,
+            ),
+        'Lobe blower': CompressorCostAlgorithm( # Eq. 16.33
+                psig_max=30.,
+                acfm_bounds=(20., 5e4),
+                hp_bounds=(1., 1e3),
+                cost=lambda Pc: exp(7.71751 + 0.7932 * log(Pc) - 0.0129 * log(Pc)**2),
+                efficiencies={
+                    'Steam turbine': 0.65,
+                    'Gas turbine': 0.35,
+                },
+                driver='Electric motor',
+                CE=567,
+                pr_max=2.,
+            ),
         'Screw': CompressorCostAlgorithm(
                 psig_max=400.,
                 acfm_bounds=(800., 2e4),
                 hp_bounds=(10., 750.),
                 cost=lambda Pc: exp(8.2496 + 0.7243 * log(Pc)),
                 efficiencies={
-                    'Electric motor': 0.80,
                     'Steam turbine': 0.65,
                     'Gas turbine': 0.35,
                 },
@@ -94,7 +133,6 @@ class Compressor(Unit, isabstract=True):
                 hp_bounds=(200., 3e4),
                 cost=lambda Pc: exp(9.1553 + 0.63 * log(Pc)),
                 efficiencies={
-                    'Electric motor': 0.80,
                     'Steam turbine': 0.65,
                     'Gas turbine': 0.35,
                 },
@@ -107,7 +145,6 @@ class Compressor(Unit, isabstract=True):
                 hp_bounds=(100., 20e3),
                 cost=lambda Pc: exp(4.6762 + 1.23 * log(Pc)),
                 efficiencies={
-                    'Electric motor': 0.85,
                     'Steam turbine': 0.65,
                     'Gas turbine': 0.35,
                 },
@@ -124,14 +161,15 @@ class Compressor(Unit, isabstract=True):
     driver_efficiency = bst.design_input(
         lb=0, ub=1,
         doc="Efficiency of driver (e.g., steam turbine or electric motor). "
-            "If not defined, a heuristic efficiency will be selected based "
-            "on the compressor type and the driver.",
+            "If not defined, the efficiency of an electric motor is estimated "
+            "based on its brake power and a heuristic efficiency is selected "
+            "for turbines.",
         default=None,
     )
     compressor_type = bst.design_input(
         catalog=baseline_cost_algorithms,
         doc="Type of compressor. If not defined, the type will be determined "
-            "based on the outlet pressure.",
+            "based on the compression ratio, outlet pressure, and inlet flow.",
         default=None,
     )
     driver = bst.design_input(
@@ -144,8 +182,8 @@ class Compressor(Unit, isabstract=True):
         },
         doc="Driver of compressor. If not defined, the driver will be determined "
             "based on type of compressor used. Centrifugal compressors default to "
-            "steam turbines while reciprocating and screw compressors default to "
-            "electric motors.",
+            "steam turbines while blowers and reciprocating and screw compressors "
+            "default to electric motors.",
         default=None,
     )
     material = bst.design_input(
@@ -157,7 +195,8 @@ class Compressor(Unit, isabstract=True):
             'Nickel alloy': 5.0,
         },
         default='Carbon steel',
-        doc="Construction material. Defaults to 'Carbon steel'.",
+        doc="Construction material. Defaults to 'Carbon steel' (cast iron "
+            "housing with sheet metal blades for blowers).",
     )
     _F_BM_default = {
         'Compressor(s)': 2.15,
@@ -173,11 +212,15 @@ class Compressor(Unit, isabstract=True):
         self.default_driver = self.driver is None
         self.default_driver_efficiency = self.driver_efficiency is None
 
-    def _determine_compressor_type(self):
+    def _determine_compressor_type(self, acfm):
         psig = (self.P - 101325.) * 14.6959 / 101325.
+        pr = self.P / self.ins[0].P
         cost_algorithms = self.baseline_cost_algorithms
         for name, alg in cost_algorithms.items():
-            if psig < alg.psig_max: return name
+            if psig >= alg.psig_max or pr > alg.pr_max: continue
+            # Low flows require a positive displacement (lobe) blower
+            if name == 'Centrifugal blower' and acfm < alg.acfm_bounds[0]: continue
+            return name
         warn('no compressor available that is recommended for a pressure of '
             f'{self.P:.5g}; defaulting to {name.lower()} compressor', DesignWarning)
         return name
@@ -194,8 +237,12 @@ class Compressor(Unit, isabstract=True):
     def _set_power(self, power):
         driver = self.driver
         if self.default_driver_efficiency: 
-            alg = self.baseline_cost_algorithms[self.compressor_type]
-            self.driver_efficiency = alg.efficiencies[driver]
+            if driver == 'Electric motor':
+                N = self.design_results['Compressors in parallel']
+                self.driver_efficiency = motor_efficiency(power / N / 0.745699872) # kW to hp
+            else:
+                alg = self.baseline_cost_algorithms[self.compressor_type]
+                self.driver_efficiency = alg.efficiencies[driver]
         driver_efficiency = self.driver_efficiency
         if driver == 'Electric motor':
             self.power_utility(power / driver_efficiency)
@@ -219,11 +266,11 @@ class Compressor(Unit, isabstract=True):
         
     def _design(self):
         design_results = self.design_results
+        acfm = self.ins[0].get_total_flow('cfm')
         if self.default_compressor_type:
-            self.compressor_type = self._determine_compressor_type()
+            self.compressor_type = self._determine_compressor_type(acfm)
         alg = self.baseline_cost_algorithms[self.compressor_type]
         acfm_lb, acfm_ub = alg.acfm_bounds
-        acfm = self.ins[0].get_total_flow('cfm')
         design_results['Compressors in parallel'] = ceil(acfm / acfm_ub) if acfm > acfm_ub else 1
         if self.default_driver: self.driver = alg.driver
     
@@ -231,11 +278,11 @@ class Compressor(Unit, isabstract=True):
         # Note: Must run `_set_power` before running parent cost algorithm
         design_results = self.design_results
         alg = self.baseline_cost_algorithms[self.compressor_type]
-        acfm_lb, acfm_ub = alg.acfm_bounds
         Pc = self.power_utility.get_property('consumption', 'hp')
         N = design_results['Compressors in parallel']
         Pc_per_compressor = Pc / N
-        bounds_warning(self, 'power', Pc, 'hp', alg.hp_bounds)
+        bounds_warning(self, 'power per compressor', Pc_per_compressor, 'hp', alg.hp_bounds)
+        bounds_warning(self, 'compression ratio', self.P / self.ins[0].P, '', (1., alg.pr_max))
         if Pc_per_compressor < 1.:
             self.baseline_purchase_costs['Compressor(s)'] = 0.
         else:
@@ -260,13 +307,14 @@ class IsothermalCompressor(Compressor, new_graphics=False):
         Whether to perform phase equilibrium calculations on
         the outflow. If False, the outlet will be assumed to be the same
         phase as the inlet.
-    type: str
-        Type of compressor : blower/centrifugal/reciprocating. If None, the type
-        will be determined automatically.
+    compressor_type: str
+        Type of compressor: 'Centrifugal blower', 'Lobe blower', 'Screw', 
+        'Centrifugal', or 'Reciprocating'. If None, the type will be determined 
+        automatically.
 
     Notes
     -----
-    Default compressor selection, design and cost algorithms are adapted from [2]_.
+    Default compressor selection, design and cost algorithms are adapted from [1]_.
 
     Examples
     --------
@@ -297,24 +345,24 @@ class IsothermalCompressor(Compressor, new_graphics=False):
     
     >>> K.results()
     Isothermal compressor                               Units               K
-    Electricity              Power                         kW            2.47
-                             Cost                      USD/hr           0.193
+    Electricity              Power                         kW            2.53
+                             Cost                      USD/hr           0.198
     Chilled water            Duty                       kJ/hr       -7.26e+03
                              Flow                     kmol/hr            7.53
                              Cost                      USD/hr          0.0363
     Design inputs            Outlet pressure               Pa         3.5e+07
                              Isentropic efficiency                          1
-                             Driver efficiency                           0.85
+                             Driver efficiency                          0.831
                              Compressor type                    Reciprocating
                              Driver                            Electric motor
                              Material                            Carbon steel
     Design results           Compressors in parallel                        1
                              Ideal power                   kW             2.1
                              Ideal duty                 kJ/hr       -7.26e+03
-    Purchase cost            Compressor(s)                USD             470
-    Total purchase cost                                   USD             470
-    Installed equipment cost                              USD        1.01e+03
-    Utility cost                                       USD/hr            0.23
+    Purchase cost            Compressor(s)                USD             483
+    Total purchase cost                                   USD             483
+    Installed equipment cost                              USD        1.04e+03
+    Utility cost                                       USD/hr           0.234
 
     """
     
@@ -357,13 +405,14 @@ class IsentropicCompressor(Compressor, new_graphics=False):
         Whether to perform phase equilibrium calculations on
         the outflow. If False, the outlet will be assumed to be the same
         phase as the inlet.
-    type: str
-        Type of compressor : blower/centrifugal/reciprocating. If None, the type
-        will be determined automatically.
+    compressor_type: str
+        Type of compressor: 'Centrifugal blower', 'Lobe blower', 'Screw', 
+        'Centrifugal', or 'Reciprocating'. If None, the type will be determined 
+        automatically.
 
     Notes
     -----
-    Default compressor selection, design and cost algorithms are adapted from [2]_.
+    Default compressor selection, design and cost algorithms are adapted from [1]_.
 
     Examples
     --------
@@ -448,6 +497,33 @@ class IsentropicCompressor(Compressor, new_graphics=False):
     Installed equipment cost                              USD       9.97e+04
     Utility cost                                       USD/hr       9.66e-05
 
+    Blowers are selected by default for low compression ratios and pressures. 
+    Size and cost the blower that supplies air to the stripping column in 
+    Example 16.8 of [1]_ (6,400 ft3/min of air from 14.5 to 21 psia):
+
+    >>> import biosteam as bst
+    >>> bst.settings.set_thermo(["N2", "O2"])
+    >>> air = bst.Stream('air', N2=79, O2=21, T=294.26, P=99974, phase='g')
+    >>> air.set_total_flow(6400, 'ft3/min')
+    >>> K = bst.units.IsentropicCompressor('K3', ins=air, outs='outlet', P=144790, eta=0.75)
+    >>> K.simulate()
+    >>> K.results()
+    Isentropic compressor                              Units                  K3
+    Electricity              Power                        kW                 171
+                             Cost                     USD/hr                13.4
+    Design inputs            Outlet pressure              Pa            1.45e+05
+                             Isentropic efficiency                          0.75
+                             Driver efficiency                             0.919
+                             Compressor type                  Centrifugal blower
+                             Driver                               Electric motor
+                             Material                               Carbon steel
+    Design results           Ideal power                  kW                 118
+                             Ideal duty                kJ/hr                   0
+                             Compressors in parallel                           1
+    Purchase cost            Compressor(s)               USD             8.2e+04
+    Total purchase cost                                  USD             8.2e+04
+    Installed equipment cost                             USD            1.76e+05
+    Utility cost                                      USD/hr                13.4
 
     """
     equation_node_names = (
@@ -520,6 +596,26 @@ class IsentropicCompressor(Compressor, new_graphics=False):
         super()._design()
         self._set_power(self.design_results['Ideal power'] / self.eta)
     
+    def get_output_phenomena_variables(self, phenomena):
+        if phenomena == 'material':
+            return ('flows',) if self._get_independent_streams() else ()
+        elif phenomena == 'energy':
+            return ('T',)
+        elif phenomena == 'nonlinearities':
+            return ('Q',)
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_phenomena_variable(self, name):
+        if name == 'Q': return self.Q
+        return super()._get_phenomena_variable(name)
+    
+    def _set_phenomena_variable(self, name, value):
+        if name == 'Q': 
+            self.Q = value.item()
+        else:
+            super()._set_phenomena_variable(name, value)
+    
     def _update_nonlinearities(self):
         feed = self.ins[0]
         out = self.outs[0]
@@ -575,16 +671,17 @@ class PolytropicCompressor(Compressor, new_graphics=False):
     n_steps: int
         Number of virtual steps used in numerical integration for hundseid method.
     compressor_type: str
-        Type of compressor : blower/centrifugal/reciprocating. If None, the type
-        will be determined automatically.
+        Type of compressor: 'Centrifugal blower', 'Lobe blower', 'Screw', 
+        'Centrifugal', or 'Reciprocating'. If None, the type will be determined 
+        automatically.
 
     Notes
     -----
-    Default compressor selection, design and cost algorithms are adapted from [2]_.
+    Default compressor selection, design and cost algorithms are adapted from [1]_.
 
     Examples
     --------
-    Simulate polytropic compression of hydrogen with 70% efficiency using the Schultz method [3]_:
+    Simulate polytropic compression of hydrogen with 70% efficiency using the Schultz method [2]_:
 
     >>> import biosteam as bst
     >>> thermo = bst.Thermo([bst.Chemical('H2')])
@@ -605,24 +702,24 @@ class PolytropicCompressor(Compressor, new_graphics=False):
         flow (kmol/hr): H2  1
     >>> K.results()
     Polytropic compressor                                  Units              K1
-    Electricity              Power                            kW            6.76
-                             Cost                         USD/hr           0.529
+    Electricity              Power                            kW             6.7
+                             Cost                         USD/hr           0.524
     Design inputs            Outlet pressure                  Pa         3.5e+07
                              Isentropic efficiency                           0.7
-                             Driver efficiency                              0.85
+                             Driver efficiency                             0.858
                              Compressor type                       Reciprocating
                              Driver                               Electric motor
                              Material                               Carbon steel
                              Number of integration steps                     100
     Design results           Polytropic work                            2.07e+04
                              Compressors in parallel                           1
-    Purchase cost            Compressor(s)                   USD        1.62e+03
-    Total purchase cost                                      USD        1.62e+03
-    Installed equipment cost                                 USD        3.48e+03
-    Utility cost                                          USD/hr           0.529
+    Purchase cost            Compressor(s)                   USD         1.6e+03
+    Total purchase cost                                      USD         1.6e+03
+    Installed equipment cost                                 USD        3.44e+03
+    Utility cost                                          USD/hr           0.524
 
 
-    Repeat using Hundseid method [4]_:
+    Repeat using Hundseid method [3]_:
 
     >>> K = bst.units.PolytropicCompressor('K1', ins=feed, outs='outlet', P=350e5, eta=0.7, method='hundseid', n_steps=200)
     >>> K.simulate()
@@ -638,41 +735,41 @@ class PolytropicCompressor(Compressor, new_graphics=False):
         flow (kmol/hr): H2  1
     >>> K.results()
     Polytropic compressor                                  Units              K1
-    Electricity              Power                            kW            6.48
-                             Cost                         USD/hr           0.507
+    Electricity              Power                            kW            6.43
+                             Cost                         USD/hr           0.503
     Design inputs            Outlet pressure                  Pa         3.5e+07
                              Isentropic efficiency                           0.7
-                             Driver efficiency                              0.85
+                             Driver efficiency                             0.857
                              Compressor type                       Reciprocating
                              Driver                               Electric motor
                              Material                               Carbon steel
                              Number of integration steps                     200
     Design results           Polytropic work                            1.98e+04
                              Compressors in parallel                           1
-    Purchase cost            Compressor(s)                   USD        1.54e+03
-    Total purchase cost                                      USD        1.54e+03
-    Installed equipment cost                                 USD         3.3e+03
-    Utility cost                                          USD/hr           0.507
+    Purchase cost            Compressor(s)                   USD        1.52e+03
+    Total purchase cost                                      USD        1.52e+03
+    Installed equipment cost                                 USD        3.27e+03
+    Utility cost                                          USD/hr           0.503
     >>> K.results()
     Polytropic compressor                                  Units              K1
-    Electricity              Power                            kW            6.48
-                             Cost                         USD/hr           0.507
+    Electricity              Power                            kW            6.43
+                             Cost                         USD/hr           0.503
     Design inputs            Outlet pressure                  Pa         3.5e+07
                              Isentropic efficiency                           0.7
-                             Driver efficiency                              0.85
+                             Driver efficiency                             0.857
                              Compressor type                       Reciprocating
                              Driver                               Electric motor
                              Material                               Carbon steel
                              Number of integration steps                     200
     Design results           Polytropic work                            1.98e+04
                              Compressors in parallel                           1
-    Purchase cost            Compressor(s)                   USD        1.54e+03
-    Total purchase cost                                      USD        1.54e+03
-    Installed equipment cost                                 USD         3.3e+03
-    Utility cost                                          USD/hr           0.507
+    Purchase cost            Compressor(s)                   USD        1.52e+03
+    Total purchase cost                                      USD        1.52e+03
+    Installed equipment cost                                 USD        3.27e+03
+    Utility cost                                          USD/hr           0.503
 
 
-    Repeat using Hundseid method [4]_:
+    Repeat using Hundseid method [3]_:
 
     >>> K = bst.units.PolytropicCompressor('K1', ins=feed, outs='outlet', P=350e5, eta=0.7, method='hundseid', n_steps=200)
     >>> K.simulate()
@@ -689,21 +786,21 @@ class PolytropicCompressor(Compressor, new_graphics=False):
     
     >>> K.results()
     Polytropic compressor                                  Units              K1
-    Electricity              Power                            kW            6.48
-                             Cost                         USD/hr           0.507
+    Electricity              Power                            kW            6.43
+                             Cost                         USD/hr           0.503
     Design inputs            Outlet pressure                  Pa         3.5e+07
                              Isentropic efficiency                           0.7
-                             Driver efficiency                              0.85
+                             Driver efficiency                             0.857
                              Compressor type                       Reciprocating
                              Driver                               Electric motor
                              Material                               Carbon steel
                              Number of integration steps                     200
     Design results           Polytropic work                            1.98e+04
                              Compressors in parallel                           1
-    Purchase cost            Compressor(s)                   USD        1.54e+03
-    Total purchase cost                                      USD        1.54e+03
-    Installed equipment cost                                 USD         3.3e+03
-    Utility cost                                          USD/hr           0.507
+    Purchase cost            Compressor(s)                   USD        1.52e+03
+    Total purchase cost                                      USD        1.52e+03
+    Installed equipment cost                                 USD        3.27e+03
+    Utility cost                                          USD/hr           0.503
 
 
     """
@@ -742,7 +839,7 @@ class PolytropicCompressor(Compressor, new_graphics=False):
         k = log(out.P / feed.P) / log(feed.V / out.V)
         n_1_n = (k - 1) / k # n: polytropic exponent
         W_poly = feed.P * feed.V / n_1_n * ((out.P/feed.P)**n_1_n - 1) # kJ/kmol
-        W_isen = (out.H - feed.H) # kJ/kmol
+        W_isen = out.h - feed.h # kJ/kmol
         f = W_isen/W_poly # f: correction factor for real gases
 
         # calculate non-reversible polytropic work (accounting for eta)
@@ -823,8 +920,8 @@ class MultistageCompressor(Unit):
         the outflow of each stage. If False, the outlet will be assumed to be the same
         phase as the inlet.
     compressor_type: str
-        (setup option 1) Type of compressor : blower/centrifugal/reciprocating. If None, the type
-        will be determined automatically.
+        (setup option 1) Type of compressor: 'Centrifugal blower', 'Lobe blower', 'Screw', 
+        'Centrifugal', or 'Reciprocating'. If None, the type will be determined automatically.
     compressors: list[_CompressorBase]
         (setup option 2) List of compressors to use for each stage.
     hxs: list[HX]
@@ -832,7 +929,7 @@ class MultistageCompressor(Unit):
 
     Notes
     -----
-    Default compressor selection, design and cost algorithms are adapted from [2]_.
+    Default compressor selection, design and cost algorithms are adapted from [1]_.
 
     Examples
     --------
@@ -1074,7 +1171,8 @@ class MultistageCompressor(Unit):
         doc="Isentropic efficiency of each stage (setup option 1). Defaults to 0.7.",
     )
     compressor_type: str = bst.design_input(
-        doc="Type of compressor (setup option 1): blower/centrifugal/reciprocating. "
+        doc="Type of compressor (setup option 1): 'Centrifugal blower', "
+            "'Lobe blower', 'Screw', 'Centrifugal', or 'Reciprocating'. "
             "If None, the type will be determined automatically.",
         default=None,
     )

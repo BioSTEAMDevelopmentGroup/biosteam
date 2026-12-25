@@ -23,7 +23,7 @@ from thermosteam import (
     BipartitePhenomeGraph, PhenomeGraph, PhenomeNode, DotFile,
     all_subgraphs, 
 )
-from thermosteam.base import SparseArray
+from thermosteam.base import SparseArray, SparseVector
 from . import HeatUtility, PowerUtility
 from thermosteam.utils import registered
 from scipy.optimize import root
@@ -53,7 +53,7 @@ from . import report
 import os
 import openpyxl
 import thermosteam as tmo
-from itertools import product
+from itertools import product, permutations
 from biosteam.digraph.ascii import (
     ascii_from_units, ascii_surface, ascii_minimal, ascii_plot, ascii_color,
     ASCIIText,
@@ -90,6 +90,7 @@ class SystemSpecification:
 ObjectType = np.dtype('O')
 TRACK_CONDITION_NUMBER = 2
 TRACK_VARIABLES = 1
+PHENOMENA = ('material', 'energy', 'nonlinearities')
 
 def get_material_values(indexer_phases):
     containers = []
@@ -143,6 +144,123 @@ class Configuration:
         for i, stage in enumerate(self.stages): 
             stage._set_phenomena_tear_parameters(parameters[index[i]:index[i + 1]])
         for stage in self.stages: stage._update_auxiliaries()
+    
+    def get_phenomena_variables(self, phenomena):
+        """Return an array with the variables solved by the equations of a phenomena."""
+        return np.hstack([
+            stage._get_phenomena_variable(i) for stage in self.stages
+            for i in stage.get_output_phenomena_variables(phenomena)
+        ])
+    
+    def set_phenomena_variables(self, phenomena, values):
+        """Set the variables solved by the equations of a phenomena."""
+        index = 0
+        for stage in self.stages:
+            for i in stage.get_output_phenomena_variables(phenomena):
+                size = np.size(stage._get_phenomena_variable(i))
+                stage._set_phenomena_variable(i, values[index:(index:=index + size)])
+        for stage in self.stages: stage._update_dependent_variables()
+        for stage in self.stages: stage._update_auxiliaries()
+    
+    def get_phenomena_variable_scales(self, phenomena):
+        """
+        Return an array with the magnitude of the variables solved by the 
+        equations of a phenomena. Flow rates and conversions are relative to 
+        the largest flow rate leaving the stage so that trace chemicals do 
+        not matter.
+        """
+        scales = []
+        for stage in self.stages:
+            for i in stage.get_output_phenomena_variables(phenomena):
+                values = stage._get_phenomena_variable(i)
+                if i in ('flows', 'conversion'):
+                    values = np.full(np.size(values), max([i.mol.max() for i in stage.outs]))
+                scales.append(np.abs(values))
+        return np.hstack(scales)
+    
+    def get_state(self):
+        """Return the data of all streams and unit operations."""
+        units = set([*self.path, *self.stages, *[j for i in self.stages for j in i.auxiliary_units]])
+        streams = set([i for unit in units for i in (*unit.ins, *unit.outs) if i])
+        mutable = (np.ndarray, SparseVector, SparseArray, dict)
+        return (
+            [(i, i.get_data()) for i in streams],
+            [(vars(unit), name, value, value.copy() if isinstance(value, mutable) else None)
+             for unit in units for name, value in vars(unit).items()]
+        )
+    
+    def set_state(self, state):
+        """Set the data given by `get_state`."""
+        streams, attributes = state
+        for stream, data in streams: stream.set_data(data)
+        for dct, name, value, data in attributes:
+            if isinstance(value, dict):
+                value.clear()
+                value.update(data)
+            elif data is not None: # Arrays may be shared
+                value[:] = data
+            dct[name] = value
+    
+    def get_condition_numbers(self, phenomena, update_nonlinearities):
+        """
+        Return a dictionary with the condition number of the solution of each 
+        phenomena with respect to the variables of every other phenomena. 
+        The state of the system does not change.
+        """
+        def solve_nonlinearities():
+            for i in self.path: i._update_phenomena_specifications()
+            self.solve_nonlinearities()
+        
+        solvers = {
+            'material': lambda: self.solve_material_flows(update_errors=False),
+            'energy': self.solve_energy_flows,
+            'nonlinearities': solve_nonlinearities,
+        }
+        condition_numbers = {}
+        initial_state = state = self.get_state()
+        
+        # Relaxation is a feature of the algorithm, not of the phenomena
+        partition = bst.PhasePartition
+        relaxation_factors = {i: j for i, j in vars(partition).items() if i.endswith('_relaxation_factor')}
+        material_relaxation_factor = self.material_relaxation_factor
+        energy_relaxation_factor = self.energy_relaxation_factor
+        self.material_relaxation_factor = self.energy_relaxation_factor = None
+        for i in relaxation_factors: setattr(partition, i, 0)
+        try:
+            if update_nonlinearities:
+                self.solve_nonlinearities()
+                state = self.get_state()
+            variables = { # Specifications may leave a phenomena without variables
+                i: self.get_phenomena_variables(i) for i in phenomena
+                if any([stage.get_output_phenomena_variables(i) for stage in self.stages])
+            }
+            for response, change in permutations(phenomena, 2):
+                key = f'{response}/{change}'
+                if response not in variables or change not in variables:
+                    condition_numbers[key] = 0.
+                    continue
+                solve = solvers[response]
+                values = variables[change]
+                self.set_state(state)
+                solve()
+                scales = self.get_phenomena_variable_scales(response)
+                
+                def f(x): # Variables are relative to their values
+                    self.set_state(state)
+                    self.set_phenomena_variables(change, x * values)
+                    solve()
+                    return self.get_phenomena_variables(response) / scales
+                
+                # Values decrease so that fractions do not go above 1
+                condition_numbers[key] = flx.function_condition_number(
+                    f, np.ones(values.size), step=-1e-6, ord=np.inf
+                )
+        finally:
+            for i, j in relaxation_factors.items(): setattr(partition, i, j)
+            self.material_relaxation_factor = material_relaxation_factor
+            self.energy_relaxation_factor = energy_relaxation_factor
+            self.set_state(initial_state)
+        return condition_numbers
     
     def get_composition_sensitive_flows(self):
         streams = []
@@ -226,7 +344,7 @@ class Configuration:
             delayed = [(i, j) for i, j in enumerate(b) if j.dtype is ObjectType]
         return delayed
     
-    def solve_material_flows(self, composition_sensitive=False, full_output=False):
+    def solve_material_flows(self, composition_sensitive=False, full_output=False, update_errors=True):
         if composition_sensitive:
             stages = self.composition_sensitive_stages
             relaxation_factor = None
@@ -281,7 +399,7 @@ class Configuration:
             if np.isnan(A).any(): raise RuntimeError('invalid number encountered')
             b = np.array(b)
             containers, old_values = get_material_values(objs)
-            if not composition_sensitive:
+            if update_errors and not composition_sensitive:
                 # Largest residual of the material balance and largest flow 
                 # of each chemical, before the flows are updated
                 self.material_errors = abs(np.einsum('ijk,ki->ji', A, old_values) - b).max(axis=0)
@@ -2752,12 +2870,14 @@ class System:
                 with self.stage_configuration(aggregated=False) as conf:
                     conf.solve_material_flows()
                     if self.tracking_flag: self._collect_variables('material')
+                return
             elif algorithm == 'Phenomena based':
                 self.run_phenomena()
             elif algorithm == 'Phenomena modular':
                 self.run_phenomena_modular()
             else:
                 raise RuntimeError(f'unknown algorithm {algorithm!r}')
+            if self.tracking_flag == TRACK_CONDITION_NUMBER: self._collect_condition_numbers()
 
     def run_sequential_modular(self):
         """Run mass and energy balances for each element in the path
@@ -2775,8 +2895,6 @@ class System:
                 if integrated: f(i, i.simulate) 
                 else: f(i, i.converge)
             else: raise RuntimeError('path elements must be either a unit or a system')
-        if flag == TRACK_CONDITION_NUMBER:
-            self._collect_recycle_condition_number()
 
     def run_phenomena(self):
         """Decouple and linearize material, equilibrium, summation, enthalpy,
@@ -2864,6 +2982,22 @@ class System:
             track=True, 
             condition_number=False,
         ):
+        """
+        Track the variables of all stages during simulation.
+        
+        Parameters
+        ----------
+        track : bool, optional
+            Whether to track convergence. Defaults to True.
+        condition_number : bool, optional
+            Whether to also save the condition numbers given by 
+            :meth:`~System.get_condition_number` after each iteration of 
+            a phenomena-based simulation. These are saved in 
+            `condition_number_profile` as a dictionary with a list for each 
+            interaction. The time to compute them is not counted as part of 
+            the simulation. Defaults to False.
+        
+        """
         if track:
             self.tracking_flag = track + condition_number
             with self.stage_configuration(aggregated=False) as conf:
@@ -2883,17 +3017,9 @@ class System:
             self.equation_profiles = {}
             self.edge_profiles = {}
             self.grouped_variables = {}
-            if condition_number:
-                if self.algorithm == 'Sequential modular':
-                    self.condition_number_profile = {
-                        'recycle': [],
-                    }
-                else:
-                    self.condition_number_profile = {
-                        'material': [],
-                        'energy': [],
-                        'phenomenode': [],
-                    }
+            self.condition_number_profile = {
+                '/'.join(i): [] for i in permutations(PHENOMENA, 2)
+            } if condition_number else None
             self.timer = Timer()
             self.timer.start()
                 
@@ -2903,6 +3029,7 @@ class System:
             self.equation_nodes = None
             self.variable_nodes = None
             self.variable_profiles = None
+            self.condition_number_profile = None
             self.equation_profiles = None
             self.edge_profiles = None
             self.grouped_variables = None
@@ -3145,29 +3272,91 @@ class System:
         M = len(self.timer.record)
         assert M == N
 
-    # TODO: Decide whether to remove condition number analysis.
-    def _collect_recycle_condition_number(self):
-        pass
+    def get_condition_number(self, interactions=None):
+        """
+        Return a dictionary with the condition number of each interaction 
+        between the material, energy, and nonlinear equations at the current 
+        solution of the system. 
 
-    def _collect_material_condition_number(self):
-        pass
+        Parameters
+        ----------
+        interactions : tuple[str], optional
+            Phenomena to include. The condition number is given for every pair. 
+            Defaults to ('material', 'energy', 'nonlinearities').
+
+        Returns
+        -------
+        dict[str, float]
+            The key 'material/energy' is the sensitivity of the material flows 
+            (solved by the material balances) to changes in the energy variables.
+
+        Notes
+        -----
+        Phenomena-based simulation solves the variables of each phenomena while 
+        those of others are constant. The variables of each stage depend on its 
+        specifications (see `get_output_phenomena_variables` of each unit):
+        
+        * nonlinearities: partition coefficients, conversions, and bubble point 
+          temperatures.
+        * energy: phase ratios or temperatures.
+        * material: flow rates by chemical.
+        
+        The condition number of interaction i/j is
+        
+        .. math:: \\kappa_{i/j} = \\frac{\\|J\\|_\\infty \\|x_j\\|_\\infty}{\\|f_i(x_j)\\|_\\infty}
+        
+        where :math:`x_j` are the variables of j, :math:`f_i` is the solution 
+        of i, and :math:`J` is the Jacobian by finite differences. If all 
+        variables of j change by up to 1%, those of i change by up to 
+        :math:`\\kappa_{i/j}` %. Changes in :math:`x_j` are relative to each 
+        variable. Changes in :math:`f_i` are also relative to each variable, 
+        except for flow rates and conversions, which are relative to the largest 
+        flow rate of the stage. Only direct effects are included; for example, 
+        the phase ratio of a distillation stage has no direct effect on its 
+        bubble point.
+        
+        Examples
+        --------
+        Sensitivities in a distillation column. The energy variables have no
+        direct effect on the bubble points:
+        
+        >>> import biosteam as bst
+        >>> bst.settings.set_thermo(['Water', 'Ethanol'], cache=True)
+        >>> feed = bst.Stream('feed', Ethanol=80, Water=100, T=353.455)
+        >>> column = bst.MESHDistillation('column', ins=feed, 
+        ...     N_stages=5, feed_stages=[2], outs=['vapor', 'liquid'],
+        ...     reflux=0.673, boilup=2.57, LHK=('Ethanol', 'Water'), 
+        ... )
+        >>> sys = bst.System('sys', path=[column])
+        >>> sys.simulate()
+        >>> for i, j in sys.get_condition_number().items(): print(i, round(j, 2))
+        material/energy 0.91
+        material/nonlinearities 1.3
+        energy/material 0.09
+        energy/nonlinearities 4.52
+        nonlinearities/material 1.22
+        nonlinearities/energy 0.0
+        
+        """
+        if interactions is None: interactions = PHENOMENA
+        return self._get_condition_numbers(interactions, update_nonlinearities=True)
     
-    def _collect_energy_condition_number(self):
-        pass
+    def _get_condition_numbers(self, phenomena, update_nonlinearities):
+        for i in self.units: i.tracking = False
+        try:
+            with self.stage_configuration(aggregated=False) as conf:
+                return conf.get_condition_numbers(phenomena, update_nonlinearities)
+        finally:
+            for i in self.units: i.tracking = bool(self.tracking_flag)
     
-    def _collect_phenomena_condition_number(self):
-        pass
+    def _collect_condition_numbers(self):
+        with self.timer.offset():
+            condition_numbers = self._get_condition_numbers(PHENOMENA, update_nonlinearities=False)
+            for i, j in condition_numbers.items(): self.condition_number_profile[i].append(j)
             
     def _collect_variables(self, key):
         self.timer.measure()
         with self.timer.offset():
-            if self.tracking_flag == TRACK_CONDITION_NUMBER:
-                if key == 'material':
-                    self._collect_material_condition_number()
-                elif key == 'energy':
-                    self._collect_energy_condition_number()
-                elif key == 'phenomenode':
-                    self._collect_phenomena_condition_number()
             grouped_variables = self.grouped_variables
             if isinstance(key, str): key = (key,)
             if key in grouped_variables:

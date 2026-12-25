@@ -1013,6 +1013,64 @@ class Unit:
             i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
         for i, T in zip(self.flat_outs, parameters[index:]): i.T = T
     
+    def get_output_phenomena_variables(self, phenomena):
+        """
+        Return the names of the variables solved by the equations of a 
+        phenomena in phenomena-based simulation. These depend on the 
+        specified variable.
+        
+        Parameters
+        ----------
+        phenomena : str
+            Can be 'nonlinearities', 'energy', or 'material'.
+        
+        """
+        if phenomena == 'material':
+            return ('flows',) if self._get_independent_streams() else ()
+        elif phenomena == 'energy':
+            return ('T',) if self.specified_variable == 'Q' else ()
+        elif phenomena == 'nonlinearities':
+            return ('conversion',)
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_independent_streams(self):
+        # The flow rates of a single outlet are given by the inlets and any reaction
+        if len(self.flat_outs) == 1: return [i for i in self.flat_ins if i.material_equations]
+        return self._get_phenomena_tear_streams()
+    
+    def _update_dependent_variables(self):
+        """Update flow rates that follow directly from other phenomena variables."""
+        if len(self.flat_outs) == 1: 
+            mol = sum([i.mol for i in self.ins])
+            if 'conversion' in self.get_output_phenomena_variables('nonlinearities'):
+                mol += self._get_phenomena_variable('conversion')
+            self.outs[0].mol[:] = mol
+    
+    def _get_phenomena_variable(self, name):
+        """Return the value of a variable given by `get_output_phenomena_variables`."""
+        if name == 'flows':
+            return np.hstack([i.mol.to_array() for i in self._get_independent_streams()])
+        elif name == 'T':
+            return self.outs[0].T
+        elif name == 'conversion':
+            return self._conversion.to_array()
+        else:
+            raise ValueError(f'invalid variable {name!r}')
+    
+    def _set_phenomena_variable(self, name, value):
+        """Set the value of a variable given by `get_output_phenomena_variables`."""
+        if name == 'flows':
+            N = self.chemicals.size
+            for n, i in enumerate(self._get_independent_streams()):
+                i.mol[:] = value[n * N:(n + 1) * N]
+        elif name == 'T':
+            self._update_variable('T', value.item())
+        elif name == 'conversion':
+            self._conversion[:] = value
+        else:
+            raise ValueError(f'invalid variable {name!r}')
+    
     def _update_auxiliaries(self): pass
     
     def _update_nonlinearities(self):
@@ -1071,7 +1129,7 @@ class Unit:
         if self.specified_variable == 'Q': 
             C = stream.C
             coefficients[self, 'T'] = -C
-            return -C * stream.T
+            return C * stream.T
         return 0
     
     def _update_variable(self, variable, value):
@@ -1115,28 +1173,24 @@ class Unit:
     
     def _create_energy_balance_equations(self):
         """
-        list[tuple[dict, float]] Create energy departure equations for 
+        list[tuple[dict, float]] Create energy balance equations for 
         phenomena-based simulation.
         """
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
         if self.specified_variable == 'Q':
-            conversion = self._conversion
-            if conversion.any(): 
-                dH = self._duty + sum([i.Hf for i in self.outs]) - sum([i.Hf for i in self.ins]) 
-            else:
-                dH = self._duty
-            coeff = {(self, 'T'): sum([i.C for i in self.outs])}
-            for i, s in enumerate(self.outs): coeff[self, i] = s.h
+            # The duty includes the heats of formation
+            outs = [i for i in self.flat_outs if not i.isempty()]
+            coeff = {(i, 'F_mol'): i.h + i.hf for i in outs}
+            coeff[self, 'T'] = sum([i.C for i in outs])
+            Q = self._duty + sum([i.C * i.T for i in outs]) + sum([i.H + i.Hf for i in fresh_inlets])
             for i in process_inlets: 
-                dH += i._update_energy_coefficient(coeff)
-            for i in fresh_inlets:
-                dH += i.H
+                if i.isempty(): continue
+                coeff[i, 'F_mol'] = -i.h - i.hf
+                Q -= i._update_energy_coefficient(coeff)
             equations.append(
-                (coeff, dH)
+                (coeff, Q)
             )
-            return equations
-        else:
-            return equations
+        return equations
     
     def _create_bulk_balance_equations(self):
         """

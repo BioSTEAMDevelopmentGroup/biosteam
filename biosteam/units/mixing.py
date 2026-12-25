@@ -150,6 +150,34 @@ class Mixer(Unit):
         for i in self.ins:
             if i.material_equations: i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
     
+    def get_output_phenomena_variables(self, phenomena):
+        if phenomena == 'material':
+            return ('flows',) if self._get_independent_streams() else ()
+        elif phenomena == 'energy':
+            return ('B',) if self.outs[0].phases == ('g', 'l') else ('T',)
+        elif phenomena == 'nonlinearities':
+            return ('K', 'T') if self.outs[0].phases == ('g', 'l') else ()
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_phenomena_variable(self, name):
+        if name not in ('K', 'B'): return super()._get_phenomena_variable(name)
+        top, bottom = [i.mol.to_array() for i in self.outs[0]]
+        if name == 'B': return top.sum() / bottom.sum()
+        distributed = (top != 0) & (bottom != 0) # Chemicals in both phases
+        return top[distributed] / bottom[distributed] * bottom.sum() / top.sum()
+    
+    def _set_phenomena_variable(self, name, value):
+        if name not in ('K', 'B'): return super()._set_phenomena_variable(name, value)
+        top, bottom = [i.mol.to_array() for i in self.outs[0]]
+        distributed = (top != 0) & (bottom != 0)
+        K = value if name == 'K' else self._get_phenomena_variable('K')
+        B = value if name == 'B' else self._get_phenomena_variable('B')
+        mol = top[distributed] + bottom[distributed]
+        bottom[distributed] = mol / (1 + K * B)
+        top[distributed] = mol - bottom[distributed]
+        for i, j in zip(self.outs[0], (top, bottom)): i.mol[:] = j
+    
     def _update_energy_coefficient(self, stream, coefficients):
         if self.outs[0].phases != ('g', 'l'):
             C = stream.C
@@ -163,7 +191,7 @@ class Mixer(Unit):
         fresh_inlets, process_inlets, equations = self._begin_energy_equations()
         Q = self.Q + sum([i.H for i in fresh_inlets])
         outlet = self.outs[0]
-        if outlet == ('g', 'l'):
+        if outlet.phases == ('g', 'l'):
             coeff = {}
             for i in self.flat_outs: coeff[i, 'F_mol'] = i.h
         else:
@@ -178,78 +206,37 @@ class Mixer(Unit):
     
     def _create_bulk_balance_equations(self):
         fresh_inlets, process_inlets, equations = self._begin_bulk_equations()
-        eq_overall = {}
-        outlet = self.outs[0]
-        eq_overall[outlet, 'F_mol'] = 1
+        # With two phases, the energy balance gives the ratio of the phases
+        eq_overall = {(i, 'F_mol'): 1 for i in self.flat_outs}
         for i in process_inlets:
             if i in eq_overall: del eq_overall[i, 'F_mol']
             else: eq_overall[i, 'F_mol'] = -1
         equations.append(
             (eq_overall, sum([i.F_mol for i in fresh_inlets]))
         )
-        if outlet.phases == ('g', 'l'):
-            top, bottom = self.flat_outs
-            eq_outs = {}
-            eq_outs[top, 'F_mol'] = 1
-            eq_outs[bottom, 'F_mol'] = -top.F_mol / bottom.F_mol
-            equations.append(
-                (eq_outs, 0)
-            )
         return equations
     
     def _reset_bulk_variable(self):
         if self.outs[0].phases == ('g', 'l'):
-            partition = self.partition
-            top, bottom = self.partition.outs
-            IDs = partition.IDs
-            partition.B = top.imol[IDs].sum() / bottom.imol[IDs].sum()
+            top, bottom = self.outs[0]
+            self.B = top.F_mol / bottom.F_mol
     
     def _create_material_balance_equations(self, composition_sensitive):
-        fresh_inlets, process_inlets, equations = self._begin_material_equations(composition_sensitive)
+        # With two phases, the split of each chemical is given by the 
+        # nonlinearities (compositions) and the energy balance (phase ratio)
         outlet, = self.outs
-        if len(outlet) == 1:
-            ones = np.ones(self.chemicals.size)
-            minus_ones = -ones
-            zeros = np.zeros(self.chemicals.size)
-            
-            # Overall flows
-            eq_overall = {outlet: ones}
-            for i in process_inlets: eq_overall[i] = minus_ones
-            equations.append(
-                (eq_overall, sum([i.mol for i in fresh_inlets], zeros))
-            )
-        else:
-            top, bottom = outlet
-            ones = np.ones(self.chemicals.size)
-            minus_ones = -ones
-            zeros = np.zeros(self.chemicals.size)
-            
-            # Overall flows
-            eq_overall = {}
-            for i in outlet: 
-                eq_overall[i] = ones
-            for i in process_inlets:
-                eq_overall[i] = minus_ones
-            equations.append(
-                (eq_overall, sum([i.mol for i in fresh_inlets], zeros))
-            )
-            
-            # Top to bottom flows
-            B = self.B
-            eq_outs = {}
-            if B == np.inf:
-                eq_outs[bottom] = ones
-            elif B == 0:
-                eq_outs[top] = ones
-            else:
-                bp = outlet.bubble_point_at_P()
-                outlet.T = bp.T
-                S = bp.K * B
-                eq_outs[top] = ones
-                eq_outs[bottom] = -S
-            equations.append(
-                (eq_outs, zeros)
-            )
+        if len(outlet) > 1: return super()._create_material_balance_equations(composition_sensitive)
+        fresh_inlets, process_inlets, equations = self._begin_material_equations(composition_sensitive)
+        ones = np.ones(self.chemicals.size)
+        minus_ones = -ones
+        zeros = np.zeros(self.chemicals.size)
+        
+        # Overall flows
+        eq_overall = {outlet: ones}
+        for i in process_inlets: eq_overall[i] = minus_ones
+        equations.append(
+            (eq_overall, sum([i.mol for i in fresh_inlets], zeros))
+        )
         return equations
     
     def _update_variable(self, variable, value):

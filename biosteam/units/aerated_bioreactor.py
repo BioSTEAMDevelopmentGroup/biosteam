@@ -160,18 +160,18 @@ class AeratedBioreactor(AbstractStirredTankReactor):
                         Glucose  139
     [1] air  
         phase: 'g', T: 305.15 K, P: 101325 Pa
-        flow (kmol/hr): O2  1.02e+03
-                        N2  3.83e+03
+        flow (kmol/hr): O2  1.07e+03
+                        N2  4.03e+03
     outs...
     [0] vent  
         phase: 'g', T: 305.15 K, P: 101325 Pa
-        flow (kmol/hr): Water  237
+        flow (kmol/hr): Water  249
                         CO2    416
-                        O2     603
-                        N2     3.83e+03
+                        O2     655
+                        N2     4.03e+03
     [1] product  
         phase: 'l', T: 305.15 K, P: 101325 Pa
-        flow (kmol/hr): Water    6.84e+03
+        flow (kmol/hr): Water    6.83e+03
                         Glucose  69.4
     
     """

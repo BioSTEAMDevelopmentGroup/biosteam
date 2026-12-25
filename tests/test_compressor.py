@@ -11,6 +11,7 @@ import pytest
 import biosteam as bst
 from numpy.testing import assert_allclose
 from thermo import SRK, PR
+from biosteam.units.design_tools import motor_efficiency
 
 
 def test_isentropic_hydrogen_compressor():
@@ -99,7 +100,7 @@ def test_isothermal_hydrogen_compressor():
     # check compressor design
     assert K.compressor_type == "Reciprocating"
     assert K.driver == "Electric motor"
-    eta_motor = K.baseline_cost_algorithms[K.compressor_type].efficiencies["Electric motor"]
+    eta_motor = motor_efficiency(ideal_power / eta / 0.745699872)
     expected_power = ideal_power / eta / eta_motor
     actual_power = K.power_utility.rate
     assert_allclose(
@@ -130,7 +131,7 @@ def test_isothermal_hydrogen_compressor():
     # check compressor design
     assert K.compressor_type == "Reciprocating"
     assert K.driver == "Electric motor"
-    eta_motor = K.baseline_cost_algorithms[K.compressor_type].efficiencies["Electric motor"]
+    eta_motor = motor_efficiency(ideal_power / eta / 0.745699872)
     expected_power = ideal_power / eta / eta_motor
     actual_power = K.power_utility.rate
     assert_allclose(
@@ -197,7 +198,7 @@ def test_polytropic_hydrogen_compressor():
     assert K.compressor_type == "Reciprocating"
     assert K.driver == "Electric motor"
     assert len(K.heat_utilities) == 0 and K.net_duty == 0.
-    expected_power = 6.484199755124557
+    expected_power = 6.4347885585569236
     actual_power = K.power_utility.rate
     assert_allclose(
         [actual_power, K.design_results['Compressors in parallel']],
@@ -205,6 +206,24 @@ def test_polytropic_hydrogen_compressor():
         rtol=1e-3,
     )
     pass
+
+
+def test_polytropic_methods_agree_at_plant_scale():
+    # At low pressures, both methods should give the same work per mole 
+    # regardless of the flow rate.
+    bst.F.set_flowsheet('polytropic_methods_agree_at_plant_scale')
+    bst.settings.set_thermo(['N2', 'O2'], cache=True)
+    for F_mol in (1, 400):
+        air = bst.Stream(N2=0.79 * F_mol, O2=0.21 * F_mol, T=300, phase='g')
+        schultz = bst.PolytropicCompressor(ins=air, P=1.6e5, eta=0.75, method='schultz')
+        schultz.simulate()
+        hundseid = bst.PolytropicCompressor(ins=air, P=1.6e5, eta=0.75, method='hundseid')
+        hundseid.simulate()
+        assert_allclose(
+            [schultz.design_results['Polytropic work'], schultz.outs[0].T],
+            [hundseid.design_results['Polytropic work'], hundseid.outs[0].T],
+            rtol=1e-3,
+        )
 
 
 def test_multistage_hydrogen_compressor_simple():
@@ -250,7 +269,7 @@ def test_multistage_hydrogen_compressor_simple():
     # check power utility
     assert_allclose(
         [K.power_utility.consumption, K.power_utility.production, K.power_utility.rate, K.power_utility.cost],
-        [4.669790810710772, 3.86967926182525, 0.8001115488855222, 0.06256872312284784],
+        [4.719797782516035, 3.86967926182525, 0.8501185206908515, 0.06647926831802459],
         rtol=1e-3,
     )
     pass
@@ -316,7 +335,7 @@ def test_multistage_hydrogen_compressor_advanced():
     # check power utility
     assert_allclose(
         [K.power_utility.consumption, K.power_utility.production, K.power_utility.rate, K.power_utility.cost],
-        [6.021683407067501, 5.848476544603433, 0.1732068624640677, 0.013544776644690094],
+        [6.032508824725188, 5.848476544603433, 0.1840322913680703, 0.0143913251849831],
         rtol=1e-3,
     )
 
@@ -380,8 +399,67 @@ def test_compressor_design():
     
     K.default_compressor_type = K.default_driver = K.default_driver_efficiency = True
     assert_allclose([installed_equipment_cost_at_psig(i) for i in pressures],
-                    [ 2267264.256152,  5179043.514644, 10479970.002024],
+                    [2023630.170678, 5179043.514644, 9309004.412392],
                     rtol=1e-3)
+
+def test_blower_design_and_cost():
+    # Example 16.8 in Seider et al. (2017). Product and Process Design Principles.
+    # A blower supplies 6,400 ft3/min of air at 70 F and 14.5 psia to a stripping 
+    # column at 21 psia.
+    bst.F.set_flowsheet('blower_design_and_cost')
+    bst.settings.set_thermo(['N2', 'O2'], cache=True)
+    CEPCI = bst.settings.CEPCI
+    bst.settings.CEPCI = 600
+    air = bst.Stream(N2=79, O2=21, T=294.26, P=99974, phase='g')
+    air.set_total_flow(6400, 'ft3/min')
+    
+    K = bst.IsentropicCompressor(ins=air, P=144790, eta=0.75)
+    K.simulate()
+    assert K.compressor_type == 'Centrifugal blower'
+    assert K.driver == 'Electric motor'
+    brake_power = K.design_results['Ideal power'] / K.eta / 0.745699872
+    consumed_power = K.power_utility.get_property('consumption', 'hp')
+    assert_allclose(
+        [brake_power, K.driver_efficiency, consumed_power, K.purchase_cost],
+        [211, 0.92, 229, 86500],
+        rtol=5e-3
+    )
+    K.material = 'Stainless steel'
+    K.simulate()
+    assert_allclose(K.purchase_cost, 2.5 * 86500, rtol=5e-3)
+    
+    K = bst.IsentropicCompressor(
+        ins=air, P=144790, eta=0.65, compressor_type='Lobe blower'
+    )
+    K.simulate()
+    consumed_power = K.power_utility.get_property('consumption', 'hp')
+    assert_allclose(consumed_power, 265, rtol=5e-3)
+    # The book does not cost this blower; this is Eq. 16.33 evaluated at 265 hp
+    assert_allclose(K.purchase_cost, 133000, rtol=5e-3)
+    bst.settings.CEPCI = CEPCI
+
+def test_blower_selection():
+    bst.F.set_flowsheet('blower_selection')
+    bst.settings.set_thermo(['N2', 'O2', 'H2'], cache=True)
+    
+    def compressor_type(acfm, P_in, P_out, **composition):
+        feed = bst.Stream(**composition, T=300, P=P_in, phase='g')
+        feed.set_total_flow(acfm, 'ft3/min')
+        K = bst.IsentropicCompressor(ins=feed, P=P_out)
+        K.simulate()
+        return K.compressor_type
+    
+    air = dict(N2=79, O2=21)
+    atm = 101325
+    # Aeration of a 5 m deep basin
+    assert compressor_type(5000, atm, 1.6 * atm, **air) == 'Centrifugal blower'
+    assert compressor_type(50, atm, 1.6 * atm, **air) == 'Lobe blower'
+    # Vacuum service
+    assert compressor_type(5000, 0.6 * atm, atm, **air) == 'Centrifugal blower'
+    # Compression ratio is too high for a blower
+    assert compressor_type(5000, atm, 2.5 * atm, **air) == 'Screw'
+    # Recycle gas in ammonia synthesis; low compression ratio, but high pressure
+    assert compressor_type(5000, 190e5, 200e5, N2=1, H2=3) == 'Centrifugal'
 
 def test_multistage_setup_does_not_recreate_subcomponents():
     bst.settings.set_thermo(["H2"])
@@ -416,10 +494,13 @@ def test_multistage_setup_updates_after_changing_specifications():
 
 if __name__ == '__main__':
     test_compressor_design()
+    test_blower_design_and_cost()
+    test_blower_selection()
     test_isentropic_hydrogen_compressor()
     test_isentropic_two_phase_steam_compressor()
     test_isothermal_hydrogen_compressor()
     test_polytropic_hydrogen_compressor()
+    test_polytropic_methods_agree_at_plant_scale()
     test_multistage_hydrogen_compressor_simple()
     test_multistage_hydrogen_compressor_advanced()
     test_multistage_setup_does_not_recreate_subcomponents()

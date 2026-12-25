@@ -424,6 +424,16 @@ class Separator(Unit):
         if self.P:
             top.P = bottom.P = self.P
         
+    def get_output_phenomena_variables(self, phenomena):
+        if phenomena == 'material':
+            return ('flows',)
+        elif phenomena == 'energy':
+            return ('T',) if self.T is None else ()
+        elif phenomena == 'nonlinearities':
+            return ()
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
     def _update_nonlinearities(self): pass # Splits are constant
     
     def _create_material_balance_equations(self, composition_sensitive):
