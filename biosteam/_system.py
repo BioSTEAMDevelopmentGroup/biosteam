@@ -5785,7 +5785,7 @@ class AgileSystem:
         self.utility_cost = sum([i.utility_cost for i in operation_mode_results])
         self.feeds = list(set(sum([i.feeds for i in operation_mode_results], [])))
         self.products = list(set(sum([i.products for i in operation_mode_results], [])))
-        self.purchase_cost = sum([u.purchase_cost for u in self.unit_capital_costs])
+        self.purchase_cost = sum([u.purchase_cost for u in self.unit_capital_costs.values()])
         lang_factor = self.lang_factor
         if lang_factor:
             self.installed_equipment_cost = sum([u.purchase_cost * lang_factor for u in self.unit_capital_costs.values()])
