@@ -1071,7 +1071,7 @@ class Unit:
         else:
             raise ValueError(f'invalid variable {name!r}')
     
-    def _update_auxiliaries(self): pass
+    def _update_internal_streams(self): pass
     
     def _update_nonlinearities(self):
         """
@@ -1088,7 +1088,7 @@ class Unit:
             -sum([i.mol for i in ins], 0)
         )
         if hasattr(self, '_conversion'):
-            f = bst.PhasePartition.conversion_relaxation_factor
+            f = bst.StageEquilibrium.conversion_relaxation_factor
             self._conversion = conversion = f * self._conversion + (1 - f) * new
         else: # First iteration
             self._conversion = conversion = new

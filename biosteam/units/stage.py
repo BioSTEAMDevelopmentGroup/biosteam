@@ -46,7 +46,6 @@ __all__ = (
     'ReactivePhaseStage',
     'StageEquilibrium',
     'MultiStageEquilibrium',
-    'PhasePartition',
 )
 
 class IterationResult(NamedTuple):
@@ -1386,7 +1385,7 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
             super()._set_phenomena_variable(name, value)
     
     def _update_nonlinearities(self):
-        f = PhasePartition.conversion_relaxation_factor
+        f = StageEquilibrium.conversion_relaxation_factor
         old = self.conversion
         h = self.conversion_homotopy
         new = h * self.reaction.conversion(self.ins[0]) + (1. - h) * self.hot_start_conversion
@@ -1450,52 +1449,95 @@ class StageEquilibrium(Unit):
     _N_outs = 2
     _ins_size_is_fixed = False
     _outs_size_is_fixed = False
-    auxiliary_unit_names = ('partition', 'mixer', 'splitters')
+    strict_infeasibility_check = False
+    conversion_homotopy = 1. # Fraction of the reaction rate in phenomena-based iterations of a system; the rest is the hot start conversion.
+    hot_start_conversion = 0. # Conversion in the sequential run of a system.
+    conversion_relaxation_factor = 0.8
+    S_relaxation_factor = 0
+    B_relaxation_factor = 0
+    K_relaxation_factor = 0
+    T_relaxation_factor = 0
+    gamma_y_relaxation_factor = 0
+    Pphi_relaxation_factor = 0
     
     def __init__(self, ID='', ins=None, outs=(), thermo=None, *, 
             phases, partition_data=None, top_split=0, bottom_split=0,
             top_chemical=None, reaction=None, vlle=False, **specifications
         ):
         self._N_outs = 2 + int(top_split) + int(bottom_split)
+        Unit.__init__(self, ID, ins, outs, thermo)
         self.phases = phases
         self.vlle = vlle
-        Unit.__init__(self, ID, ins, outs, thermo)
-        mixer = self.auxiliary(
-            'mixer', bst.Mixer, ins=self.ins, 
-        )
-        mixer.outs[0].phases = phases
-        partition = self.auxiliary(
-            'partition', PhasePartition, ins=mixer-0, phases=phases,
-            partition_data=partition_data, top_chemical=top_chemical,
-            outs=(
-                None if top_split else self.outs[0],
-                None if bottom_split else self.outs[1],
-            ),
-            vlle=vlle
-        )
+        self.partition_data = partition_data
+        self.top_chemical = top_chemical
         self.reaction = reaction
         self.top_split = top_split
         self.bottom_split = bottom_split
-        self.splitters = []
-        if top_split:
-            self.auxiliary(
-                'splitters', bst.Splitter, 
-                partition-0, [self.outs[2], self.outs[0]],
-                split=top_split,
-            )
-        if bottom_split:
-            self.auxiliary(
-                'splitters', bst.Splitter, 
-                partition-1, [self.outs[-1], self.outs[1]],
-                split=bottom_split, 
-            )
+        self.use_cache = True
+        
+        # Equilibrium and reaction variables
+        self.IDs = None # Chemicals in equilibrium
+        self.K = None # Partition coefficients
+        self.gamma_y = None # Activity coefficients of the top phase
+        self.Pphi = None # Pressure times the fugacity coefficients of the vapor
+        self.conversion = None # Net flow rate of chemicals produced by reaction
+        
+        # Stage variables and specifications
+        self.B = None
+        self.T = None
+        self.P = None
+        self.Q = None
+        self.X = None
+        self.Y = None
+        self.wt = None
+        self.purity_IDs = None
+        self.specified_variable = None
+        
+        # The stage mixes its inlets, partitions the mixed feed into a top
+        # and a bottom phase, and splits a side draw from each phase. Streams
+        # within the stage are not registered (they have no ID).
+        thermo = self.thermo
+        self.mixed_feed = mixed_feed = tmo.Stream(None, thermo=thermo)
+        mixed_feed.phases = phases
+        
+        # Without a side draw, a phase leaves the stage as its outlet
+        if top_split: self._top_phase = tmo.Stream(None, thermo=thermo)
+        if bottom_split: self._bottom_phase = tmo.Stream(None, thermo=thermo)
+        top_phase = self.top_phase
+        bottom_phase = self.bottom_phase
+        if phases == ('L', 'g', 'l'):
+            top_phase.phase = 'g'
+            bottom_phase.phases = ('L', 'l')
+        else:
+            top_phase.phase, bottom_phase.phase = phases
+        # Both phases share their flows and thermal condition with the mixed outlet.
+        # The condition is that of the first stream, so new streams (without an ID) go last.
+        self.mixed_outlet = tmo.MultiStream.from_streams(
+            [top_phase, bottom_phase] if top_phase.ID else [bottom_phase, top_phase]
+        )
+        
         self.specify_variables(**specifications)
     
-    def _update_auxiliaries(self):
-        for i in self.splitters: i.ins[0].mix_from(i.outs, energy_balance=False)
-        self.mixer.outs[0].mix_from(self.ins, energy_balance=False)
+    def _update_internal_streams(self):
+        # Streams within the stage follow the inlets and outlets
+        if self.top_split: self._top_phase.mix_from([self.top_side_draw, self.top], energy_balance=False)
+        if self.bottom_split: self._bottom_phase.mix_from([self.bottom_side_draw, self.bottom], energy_balance=False)
+        self.mixed_feed.mix_from(self.ins, energy_balance=False)
+    
+    def _split_side_draws(self):
+        if self.top_split: self._top_phase.split_to(self.top_side_draw, self.top, self.top_split)
+        if self.bottom_split: self._bottom_phase.split_to(self.bottom_side_draw, self.bottom, self.bottom_split)
     
     # %% Streams
+    
+    @property
+    def top_phase(self):
+        """Stream: Top phase of the stage before its side draw."""
+        return self._top_phase if self.top_split else self._outs[0]
+    @property
+    def bottom_phase(self):
+        """Stream: Bottom phase of the stage before its side draw."""
+        return self._bottom_phase if self.bottom_split else self._outs[1]
     
     @property
     def extract(self):
@@ -1538,160 +1580,54 @@ class StageEquilibrium(Unit):
     
     def add_feed(self, stream):
         self.ins.append(stream)
-        self.mixer.ins.append(
-            self.auxlet(
-                stream
-            )
-        )
     
     # %% Variables and specifications
     
-    @property
-    def specified_variable(self):
-        return self.partition.specified_variable
-    @specified_variable.setter
-    def specified_variable(self, specified_variable):
-        self.partition.specified_variable = specified_variable
-    
-    @property
-    def wt(self):
-        return self.partition.wt
-    @wt.setter
-    def wt(self, wt):
-        self.partition.wt = wt
-    
-    @property
-    def Q(self):
-        return self.partition.Q
-    @Q.setter
-    def Q(self, Q):
-        self.partition.Q = Q
-    
-    @property
-    def B(self):
-        return self.partition.B
-    @B.setter
-    def B(self, B):
-        self.partition.B = B
-    
-    @property
-    def W(self):
-        return self.partition.W
-    @W.setter
-    def W(self, W):
-        self.partition.W = W
-    
-    @property
-    def F(self):
-        return self.partition.F
-    @F.setter
-    def F(self, F):
-        self.partition.F = F
-    
-    @property
-    def X(self):
-        return self.partition.X
-    @X.setter
-    def X(self, X):
-        self.partition.X = X
-    
-    @property
-    def Y(self):
-        return self.partition.Y
-    @Y.setter
-    def Y(self, Y):
-        self.partition.Y = Y
-    
-    @property
-    def T(self):
-        return self.partition.T
-    @T.setter
-    def T(self, T):
-        self.partition.T = T
-        for i in self.partition.outs: i.T = T
-    
-    @property
-    def P(self):
-        return self.partition.P
-    @P.setter
-    def P(self, P):
-        self.partition.P = P
-        for i in self.partition.outs: i.P = P
-    
-    @property
-    def K(self):
-        return self.partition.K
-    @K.setter
-    def K(self, K):
-        self.partition.K = K
-    
-    @property
-    def x(self):
-        return self.partition.x
-    @x.setter
-    def x(self, x):
-        self.partition.x = x
-        
-    @property
-    def y(self):
-        return self.partition.y
-    @y.setter
-    def y(self, y):
-        self.partition.y = y
-    
-    @property
-    def reaction(self):
-        return self.partition.reaction
-    @reaction.setter
-    def reaction(self, reaction):
-        self.partition.reaction = reaction
-        
     def specify_variables(self, *, wt=None, **specifications):
-        partition = self.partition
-        partition.Q = partition.B = partition.T = partition.F = partition.P = None
-        partition.X = partition.Y = partition.purity_IDs = None
+        self.Q = self.B = self.T = self.F = self.P = None
+        self.X = self.Y = self.purity_IDs = None
         specified_variable = None
         P_specified = False
-        partition.wt = wt
+        self.wt = wt
         for name, value in specifications.items():
             if value is None: return
             if name in ('Q', 'Duty'):
                 specified_variable = 'Q'
-                partition.Q = value
+                self.Q = value
             elif name == 'Reflux':
                 if wt: 
-                    partition.W = inf if value == 0 else 1 / value
+                    self.W = inf if value == 0 else 1 / value
                     specified_variable = 'W'
                 else:
-                    partition.B = inf if value == 0 else 1 / value
+                    self.B = inf if value == 0 else 1 / value
                     specified_variable = 'B'
             elif name in ('B', 'Boilup'):
                 if wt: 
-                    partition.W = partition.B = value
+                    self.W = self.B = value
                     specified_variable = 'W'
                 else:
-                    partition.B = value
+                    self.B = value
                     specified_variable = 'B'
             elif name in ('T', 'Temperature'):
-                partition.T = value
-                for i in partition.outs: i.T = value
+                self.T = value
+                self.mixed_outlet.T = value
                 for i in self.outs: i.T = value
                 specified_variable = 'T'
             elif name in ('F', 'Flow'):
-                partition.F = value
+                self.F = value
                 specified_variable = 'F'
             elif name in ('X', 'Bottoms purity', 'Bottom purity', 'Y', 'Top purity'):
                 # Fraction of the given chemicals in the bottom (X) or top (Y) phase
                 IDs, fraction = value
-                partition.purity_IDs = (IDs,) if isinstance(IDs, str) else tuple(IDs)
+                self.purity_IDs = (IDs,) if isinstance(IDs, str) else tuple(IDs)
                 if name in ('Y', 'Top purity'):
-                    partition.Y = fraction
+                    self.Y = fraction
                     specified_variable = 'Y'
                 else:
-                    partition.X = fraction
+                    self.X = fraction
                     specified_variable = 'X'
             elif name in ('P', 'Pressure'):
-                partition.P = value
+                self.P = value
                 P_specified = True
             else:
                 raise RuntimeError(f"specification '{name}' not implemented for stage")
@@ -1699,6 +1635,7 @@ class StageEquilibrium(Unit):
         if N_specs == 0:
             specified_variable = 'Q'
             self.P = 101325
+            self.mixed_outlet.P = 101325
             self.Q = 0
         elif N_specs == 1:
             if specified_variable is None:
@@ -1706,905 +1643,15 @@ class StageEquilibrium(Unit):
                 self.Q = 0
             else:
                 self.P = 101325
+                self.mixed_outlet.P = 101325
         elif N_specs == 2:
             if not P_specified: raise ValueError('can only specify one of Q, T, F, B, X, Y; 2 specified')
         elif N_specs > 2:
             raise ValueError('cannot specify over 2 variables')
         self.specified_variable = specified_variable
     
-    # %% Modular simulation
+    # %% Phase partition (equilibrium and reaction)
     
-    def _run(self):
-        if self.specified_variable == 'T':
-            mix = self.mixer.outs[0]
-            mix.phase = 'l'
-            mix.mol = sum([i.mol for i in self.ins])
-            mix.T = self.T
-        else:
-            self.mixer._run()
-        self.partition._run()
-        for i in self.splitters: i._run()
-        self._update_separation_factors()
-        
-    def _update_separation_factors(self, f=None):
-        IDs = self.partition.IDs
-        if self.B == inf:
-            self.S = np.ones(len(IDs)) * inf
-        elif self.B == 0: 
-            self.S = np.zeros(len(IDs))
-        else:
-            K = self.K
-            B = self.B
-            S = K * B
-            if f is None: f = self.partition.S_relaxation_factor
-            if f == 0:
-                self.S = S
-            else:
-                self.S = np.exp((1 - f) * np.log(S) + f * np.log(self.S)) if f else S
-    
-    # %% Equation-oriented simulation
-    
-    def _stage_data(self, x, H_feed, mol_feed, H_magnitude, H_model):
-        IDs = self.partition.IDs
-        P = self.P
-        phase_top, phase_bot = self.phases
-        N_chemicals = len(IDs)
-        mol_top = x[:N_chemicals]
-        T = x[N_chemicals]
-        mol_bot = x[-N_chemicals:]
-        Htop = H_model(phase_top, mol_top, T, P) / H_magnitude
-        Hbot = H_model(phase_bot, mol_bot, T, P) / H_magnitude
-        # The duty adds to the enthalpy of the feed, so that it is scaled 
-        # like all other enthalpies in the energy balance
-        if self.specified_variable == 'Q': H_feed = H_feed + self.Q
-        return StageData(
-            T=T,
-            top=InterstageData(Htop, mol_top, self.top_split),
-            bottom=InterstageData(Hbot, mol_bot, self.bottom_split),
-            feed=FeedData(H_feed / H_magnitude, mol_feed),
-        )
-    
-    def _jacobian_data(self, x, H_magnitude, mixture, tC_model, bC_model, tmol, bmol):
-        IDs = self.partition.IDs
-        chemicals = self.chemicals[IDs]
-        P = self.P
-        phase_top, phase_bot = self.phases
-        N_chemicals = len(IDs)
-        mol_top = x[:N_chemicals]
-        T = x[N_chemicals]
-        mol_bot = x[-N_chemicals:]
-        # dEdx = jacobian(self._equilibrium_residuals_vectorized, x).df
-        dEdx = approx_derivative(self._equilibrium_residuals_vectorized, x)
-        htop = np.array([i.H(phase_top, T, P) for i in chemicals]) 
-        hbot = np.array([i.H(phase_bot, T, P) for i in chemicals])
-        if hasattr(mixture, 'active_eos'):
-            try:
-                mixture.active_eos[phase_top] = mixture.eos_args(phase_top, mol_top, T, P)
-                mixture.active_eos[phase_bot] = mixture.eos_args(phase_bot, mol_bot, T, P)
-                Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
-                Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
-                htop += mixture.dh_dep_dzs(phase_top, mol_top, T, P)
-                hbot += mixture.dh_dep_dzs(phase_bot, mol_bot, T, P)
-            finally:
-                mixture.active_eos.clear()
-        elif hasattr(mixture, 'dh_dep_dzs'):
-            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
-            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
-            htop += mixture.dh_dep_dzs(phase_top, mol_top, T, P)
-            hbot += mixture.dh_dep_dzs(phase_bot, mol_bot, T, P)
-        elif mixture.include_excess_energies:
-            htop += np.array([i.H_excess(phase_top, T, P) for i in chemicals]) 
-            hbot += np.array([i.H_excess(phase_bot, T, P) for i in chemicals])
-            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
-            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
-        else:
-            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
-            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
-        htop /= H_magnitude
-        hbot /= H_magnitude
-        # Derivatives of the specification residual (see `_energy_balance_residual`)
-        variable = self.specified_variable
-        dSpecdFtop = np.zeros(N_chemicals)
-        dSpecdFbot = np.zeros(N_chemicals)
-        dSpecdT = 0.
-        if variable == 'T':
-            dSpecdT = -1.
-        elif variable == 'B':
-            dSpecdFtop[:] = 1.
-            dSpecdFbot[:] = -self.B
-        elif variable == 'W':
-            MW = np.array([i.MW for i in chemicals])
-            dSpecdFtop[:] = MW
-            dSpecdFbot[:] = -self.W * MW
-        elif variable == 'F':
-            if self.wt:
-                dSpecdFbot[:] = -np.array([i.MW for i in chemicals])
-            else:
-                dSpecdFbot[:] = -1.
-        JD = JacobianData(
-            dEdx=dEdx,
-            dHdFtop=htop,
-            dHdFbot=hbot,
-            dHdTtop=Ctop + tC_model(phase_top, tmol, T, P),
-            dHdTbot=Cbot + bC_model(phase_bot, bmol, T, P),
-            split_top=self.top_split,
-            split_bot=self.bottom_split,
-            variable=variable,
-            dSpecdFtop=dSpecdFtop,
-            dSpecdFbot=dSpecdFbot,
-            dSpecdT=dSpecdT,
-        )
-        return JD
-    
-    @property
-    def K_model(self):
-        return self.partition.K_model
-    
-    @property
-    def _equilibrium_residuals_vectorized(self):
-        try:
-            return self._vectorized_equilibrium_residuals
-        except:
-            K_model = self.K_model
-            P = self.P
-            def residuals(x):
-                N_chemicals = (x.size - 1) // 2
-                mol_top = x[:N_chemicals]
-                mol_bottom = x[-N_chemicals:]
-                T = x[N_chemicals]
-                bulk_top = mol_top.sum()
-                bulk_bottom = mol_bottom.sum()
-                if bulk_top and bulk_bottom:
-                    y = mol_top / bulk_top
-                    x = mol_bottom / bulk_bottom
-                    K = K_model(y, x, T, P)
-                    eq_mol_top = K * mol_bottom * bulk_top / bulk_bottom
-                    error = eq_mol_top - mol_top
-                elif self.B == 0 or bulk_top:
-                    error = -mol_top
-                else:
-                    error = mol_bottom
-                return 0.1 * error
-            self._vectorized_equilibrium_residuals = lambda x: np.apply_along_axis(residuals, axis=0, arr=x)
-            return self._vectorized_equilibrium_residuals
-    
-    def _equilibrium_residuals(self, center):
-        T = center.T
-        mol_top = center.top.mol
-        mol_bottom = center.bottom.mol
-        bulk_top = mol_top.sum()
-        bulk_bottom = mol_bottom.sum()
-        if bulk_top and bulk_bottom:
-            y = mol_top / bulk_top
-            x = mol_bottom / bulk_bottom
-            if self.vlle:
-                K = self.partition._K_vlle(y, x, T, self.P)
-            else:
-                K = self.K_model(y, x, T, self.P)
-            eq_mol_top = K * mol_bottom * bulk_top / bulk_bottom
-            error = eq_mol_top - mol_top
-        elif self.B == 0 or bulk_top:
-            error = -mol_top
-        else:
-            error = mol_bottom
-        return 0.1 * error
-    
-    def _material_balance_residuals(self, upper, center, lower):
-        mol_out = center.top.mol + center.bottom.mol
-        mol_in = center.feed.mol.copy()
-        inlets = []
-        if upper: inlets.append(upper.bottom)
-        if lower: inlets.append(lower.top)
-        for inlet in inlets:
-            if inlet.split:
-                mol_in += (1 - inlet.split) * inlet.mol
-            else:
-                mol_in += inlet.mol
-        return mol_out - mol_in
-    
-    def _energy_balance_residual(self, upper, center, lower, MW):
-        var = self.specified_variable
-        if var == 'Q':
-            H_out = (center.top.H + center.bottom.H) 
-            H_in = center.feed.H
-            inlets = []
-            if upper: inlets.append(upper.bottom)
-            if lower: inlets.append(lower.top)
-            for i in inlets:
-                H_in += (1 - i.split) * i.H
-            return H_out - H_in # The duty is in the enthalpy of the feed
-        elif var == 'T':
-            return self.T - center.T
-        elif var == 'B':
-            return center.top.mol.sum() - center.bottom.mol.sum() * self.B
-        elif var == 'W':
-            return (center.top.mol * MW).sum() - (center.bottom.mol * MW).sum() * self.W
-        elif var == 'F':
-            if self.wt:
-                F = (center.bottom.mol * MW).sum()
-                return self.F * self._bulk_feed_wt - F
-            else:
-                F = center.bottom.mol.sum()
-                return self.F * self._bulk_feed - F
-        elif var == 'X' or var == 'Y':
-            # Specified chemicals in the phase minus the specified fraction of the phase
-            partition = self.partition
-            IDs = partition.IDs
-            mol = center.bottom.mol if var == 'X' else center.top.mol
-            if self.wt: mol = mol * MW
-            return mol[[IDs.index(i) for i in partition.purity_IDs if i in IDs]].sum() - getattr(self, var) * mol.sum()
-        else:
-            raise RuntimeError('unknown specification')
-    
-    def _get_point(self, x=None):
-        IDs = self.partition.IDs
-        N_chemicals = len(IDs)
-        if x is None:
-            x = np.zeros(N_chemicals * 2 + 1)
-        top, bottom = self.partition.outs
-        x[:N_chemicals] = top.imol[IDs]
-        x[N_chemicals] = self.T
-        x[-N_chemicals:] = bottom.imol[IDs]
-        return x
-    
-    def _set_point(self, x):
-        index = self._eq_index
-        N_chemicals = self._N_chemicals
-        top, bottom = self.partition.outs
-        top.mol[index] = mol_top = x[:N_chemicals]
-        if self.specified_variable != 'T':
-            self.T = x[N_chemicals]
-        bottom.mol[index] = mol_bot = x[-N_chemicals:]
-        if self.specified_variable not in 'BW':
-            bulk_bot = mol_bot.sum()
-            if bulk_bot:
-                self.B = mol_top.sum() / bulk_bot
-            else:
-                self.B = float('inf')
-        mask = mol_bot == 0
-        if mask.any():
-            mol_bot = mol_bot.copy()
-            mol_bot[mask] = 1e-32
-        self.S = mol_top / mol_bot
-        if self.B == 0: 
-            self.K = np.zeros(N_chemicals)
-        else:
-            self.K = self.S / self.B
-        for i in self.splitters: i._run()
-
-    # %% Phenomena-based simulation
-    
-    @property
-    def composition_sensitive(self):
-        return self.phases == ('L', 'l')
-    
-    def _update_energy_coefficient(self, stream, coefficients):
-        if self.specified_variable == 'Q' and self.phases == ('L', 'l'):
-            C = stream.C
-            coefficients[self, 'T'] = -C
-            H_ref = C * self.T
-        else:
-            H_ref = 0
-        return H_ref
-    
-    def _create_energy_balance_equations(self):
-        if self.specified_variable != 'Q': return []
-        fresh_inlets, process_inlets, equations = self._begin_energy_equations()
-        if self.reaction: # Enthalpies include the heat of formation
-            Q = self.Q + sum([i.H + i.Hf for i in fresh_inlets])
-            coeff = {(i, 'F_mol'): i.h + i.hf for i in self.outs}
-        else:
-            Q = self.Q + sum([i.H for i in fresh_inlets])
-            coeff = {(i, 'F_mol'): i.h for i in self.outs}
-        if self.phases == ('L', 'l'):
-            coeff[self, 'T'] = C = sum([i.C for i in self.outs])
-            Q += C * self.T
-        for i in process_inlets: 
-            if i.isempty(): continue
-            if self.reaction:
-                coeff[i, 'F_mol'] = -i.h - i.hf
-            else:
-                coeff[i, 'F_mol'] = -i.h
-            Q -= i._update_energy_coefficient(coeff)
-        return [(coeff, Q)]
-    
-    def _create_bulk_balance_equations(self):
-        top_split = self.top_split
-        bottom_split = self.bottom_split
-        fresh_inlets, process_inlets, equations = self._begin_bulk_equations()
-        top, bottom, *_ = self.outs
-        top_side_draw = self.top_side_draw
-        bottom_side_draw = self.bottom_side_draw
-
-        # # Overall flows
-        eq_overall = {}
-        reaction = self.reaction
-        if reaction: # Reactive liquid
-            # As in the material balance, the chemicals consumed react in 
-            # proportion to the flow of the liquid:
-            # outs - ins + consumed / liquid * liquid outs = fresh + produced
-            conversion = self.partition.conversion
-            liquid = self.partition.outs[1].mol.to_array()
-            predetermined_flow = sum([i.F_mol for i in fresh_inlets])
-            rhs = predetermined_flow + conversion[conversion > 0].sum()
-            for i in self.outs: eq_overall[i, 'F_mol'] = 1
-            liquid_coefficient = 1 - conversion[conversion < 0].sum() / liquid.sum()
-            eq_overall[bottom, 'F_mol'] = liquid_coefficient
-            if bottom_side_draw: eq_overall[bottom_side_draw, 'F_mol'] = liquid_coefficient
-            for i in process_inlets: eq_overall[i, 'F_mol'] = -1
-            equations.append(
-                (eq_overall, rhs)
-            )
-        else:
-            for i in self.outs: eq_overall[i, 'F_mol'] = 1
-            for i in process_inlets:
-                if i in eq_overall: del eq_overall[i, 'F_mol']
-                else: eq_overall[i, 'F_mol'] = -1
-            equations.append(
-                (eq_overall, sum([i.F_mol for i in fresh_inlets]))
-            )
-        if self.specified_variable != 'Q' or self.phases == ('L', 'l'):
-            eq_outs = {}
-            # The phase ratio is by chemicals in equilibrium; chemicals 
-            # that are not in equilibrium stay in their phase
-            partition = self.partition
-            IDs = partition.IDs
-            B = self.B
-            top_flow = partition.outs[0].F_mol
-            bottom_flow = partition.outs[1].F_mol
-            if IDs:
-                top_equilibrium = partition.outs[0].imol[IDs].sum()
-                bottom_equilibrium = partition.outs[1].imol[IDs].sum()
-                equilibrium = top_equilibrium + bottom_equilibrium
-                top_flow -= top_equilibrium
-                bottom_flow -= bottom_equilibrium
-                if B == inf:
-                    top_flow += equilibrium
-                elif equilibrium:
-                    top_flow += B * equilibrium / (1 + B)
-                    bottom_flow += equilibrium / (1 + B)
-                else: # Without flow, only the ratio is known
-                    top_flow += B
-                    bottom_flow += 1
-            # Top to bottom flow: top * bottom_flow = bottom * top_flow
-            if top_split == 1:
-                if bottom_split == 1:
-                    eq_outs[top_side_draw, 'F_mol'] = -bottom_flow
-                    eq_outs[bottom_side_draw, 'F_mol'] = top_flow
-                else:
-                    eq_outs[top_side_draw, 'F_mol'] = (bottom_split - 1) * bottom_flow
-                    eq_outs[bottom, 'F_mol'] = top_flow
-            elif bottom_split == 1:
-                eq_outs[top, 'F_mol'] = -bottom_flow
-                eq_outs[bottom_side_draw, 'F_mol'] = top_flow * (1 - top_split) 
-            else:
-                eq_outs[top, 'F_mol'] = (bottom_split - 1) * bottom_flow
-                eq_outs[bottom, 'F_mol'] = top_flow * (1 - top_split) 
-            equations.append(
-                (eq_outs, 0)
-            )
-            # Top split flows
-            if top_side_draw:
-                if top_split == 1:
-                    eq_top_split = {
-                        (top, 'F_mol'): 1,
-                    }
-                else:
-                    eq_top_split = {
-                        (top_side_draw, 'F_mol'): 1,
-                        (top, 'F_mol'): -top_split / (1 - top_split),
-                    }
-                equations.append(
-                    (eq_top_split, 0)
-                )
-            # Bottom split flows
-            if bottom_side_draw:
-                if bottom_split == 1:
-                    eq_bottom_split = {
-                        (bottom, 'F_mol'): 1,
-                    }
-                else:
-                    eq_bottom_split = {
-                        (bottom_side_draw, 'F_mol'): 1,
-                        (bottom, 'F_mol'): -bottom_split / (1 - bottom_split),
-                    }
-                equations.append(
-                    (eq_bottom_split, 0)
-                )
-        return equations
-    
-    def _create_material_balance_equations(self, composition_sensitive):
-        self._update_separation_factors()
-        partition = self.partition
-        chemicals = self.chemicals
-        pIDs = partition.IDs
-        IDs = chemicals.IDs
-        if pIDs != IDs:
-            S = np.ones(chemicals.size)
-            index = [IDs.index(i) for i in pIDs]
-            for i, j in zip(index, self.S): S[i] = j
-            pIDs = set(pIDs)
-            data = self.partition.partition_data
-            if data:
-                top = data.get('extract_chemicals') or data.get('top_chemicals', ())
-                bottom = data.get('raffinate_chemicals') or data.get('bottom_chemicals', ())
-                for i in top: S[chemicals.index(i)] = inf
-                for i in bottom: S[chemicals.index(i)] = 0
-                pIDs.update(top)
-                pIDs.update(bottom)
-            for index, ID in enumerate(IDs):
-                if ID in pIDs: continue
-                top = partition.outs[0].mol[index]
-                bottom = partition.outs[1].mol[index]
-                if top:
-                    if bottom:
-                        S[index] =  top / bottom
-                    else:
-                        S[index] =  inf
-                else:
-                    S[index] =  0
-        else:
-            S = self.S.copy()
-        top_split = self.top_split
-        bottom_split = self.bottom_split
-        fresh_inlets, process_inlets, equations = self._begin_material_equations(composition_sensitive)
-        top, bottom, *_ = self.outs
-        top_side_draw = self.top_side_draw
-        bottom_side_draw = self.bottom_side_draw
-        N = self.chemicals.size
-        ones = np.ones(N)
-        minus_ones = -ones
-        zeros = np.zeros(N)
-        
-        # # Overall flows
-        eq_overall = {}
-        reaction = self.reaction
-        if reaction: # Reactive liquid
-            # Each chemical consumed reacts in proportion to its flow in the 
-            # liquid, so that its flow cannot become negative (linearization 
-            # of the sinks of always-positive variables; Patankar, S. V. 
-            # Numerical Heat Transfer and Fluid Flow; Hemisphere, 1980). 
-            # Chemicals produced are sources:
-            # outs - ins + consumed / liquid * liquid outs = fresh + produced
-            conversion = self.partition.conversion
-            liquid = self.partition.outs[1].mol.to_array()
-            consumed = conversion < 0
-            liquid_coefficients = ones.copy()
-            liquid_coefficients[consumed] -= conversion[consumed] / liquid[consumed]
-            predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
-            rhs = predetermined_flow + np.maximum(conversion, 0.)
-            for i in self.outs: eq_overall[i] = ones
-            eq_overall[bottom] = liquid_coefficients
-            if bottom_side_draw: eq_overall[bottom_side_draw] = liquid_coefficients
-            for i in process_inlets: eq_overall[i] = minus_ones
-            equations.append(
-                (eq_overall, rhs)
-            )
-        else:
-            for i in self.outs: eq_overall[i] = ones
-            for i in process_inlets:
-                if i in eq_overall: del eq_overall[i]
-                else: eq_overall[i] = minus_ones
-            equations.append(
-                (eq_overall, sum([i.mol for i in fresh_inlets], zeros))
-            )
-        
-        # Top to bottom flows
-        eq_outs = {}
-        infmask = ~np.isfinite(S)
-        S[infmask] = 1
-        if top_split == 1:
-            if bottom_split == 1:
-                eq_outs[top_side_draw] = -ones
-                eq_outs[bottom_side_draw] = S
-            else:
-                eq_outs[top_side_draw] = -ones * (1 - bottom_split)
-                eq_outs[bottom] = S
-        elif bottom_split == 1:
-            eq_outs[top] = coef = -ones
-            eq_outs[bottom_side_draw] = S * (1 - top_split) 
-            coef[infmask] = 0
-        else:
-            eq_outs[top] = coef = -ones * (1 - bottom_split)
-            eq_outs[bottom] = S * (1 - top_split) 
-            coef[infmask] = 0
-        equations.append(
-            (eq_outs, zeros)
-        )
-        # Top split flows
-        if top_side_draw:
-            if top_split == 1:
-                eq_top_split = {
-                    top: ones,
-                }
-            else:
-                eq_top_split = {
-                    top_side_draw: ones,
-                    top: -top_split / (1 - top_split),
-                }
-            equations.append(
-                (eq_top_split, zeros)
-            )
-        # Bottom split flows
-        if bottom_side_draw:
-            if bottom_split == 1:
-                eq_bottom_split = {
-                    bottom: ones,
-                }
-            else:
-                eq_bottom_split = {
-                    bottom_side_draw: ones,
-                    bottom: -bottom_split / (1 - bottom_split),
-                }
-            equations.append(
-                (eq_bottom_split, zeros)
-            )
-        return equations
-    
-    def _reset_bulk_variable(self):
-        self._update_auxiliaries()
-        if self.specified_variable != 'B' and self.phases != ('L', 'l'):
-            partition = self.partition
-            top, bottom = self.partition.outs
-            IDs = partition.IDs
-            F_mol_top = top.imol[IDs].sum()
-            F_mol_bottom = bottom.imol[IDs].sum()
-            if F_mol_bottom:
-                partition._update_B(F_mol_top / F_mol_bottom)
-            elif F_mol_top:
-                partition._update_B(1e3)
-            else:
-                pass
-            
-    def _update_variable(self, variable, value):
-        if variable == 'T':
-            self.T = value
-            for i in self.outs: i.T = value
-        else:
-            raise ValueError('cannot update variable')
-            
-    def _update_composition_parameters(self):
-        partition = self.partition
-        data = partition.partition_data
-        if data and 'K' in data: return
-        partition._run_decoupled_Kgamma()
-    
-    def _update_net_flow_parameters(self):
-        mixer = self.mixer
-        mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
-        self.partition._run_decoupled_B()
-    
-    def _get_phenomena_tear_streams(self):
-        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_streams()
-        partition = self.partition
-        top, bottom, *_ = self.outs
-        streams = [i for i in self.ins if i.material_equations]
-        # The bubble point of the liquid gives the temperature, the partition 
-        # coefficients, and the composition of the vapor
-        streams.append(bottom)
-        if self.bottom_split: streams.append(self.bottom_side_draw)
-        # The flow rates of the vapor are only needed for specifications on 
-        # the flow rates of the phases, reaction rates that depend on the 
-        # liquid holdup, other units, and chemicals not in equilibrium
-        if (self.specified_variable in ('F', 'X', 'Y', 'T')
-            or hasattr(partition, 'liquid_holdup_volume')
-            or top.sink and top.sink.owner is not self.owner
-            or any([i.ID not in partition.IDs for i in top.available_chemicals])):
-            streams.append(top)
-            if self.top_split: streams.append(self.top_side_draw)
-        return streams
-    
-    def _get_phenomena_tear_parameters(self):
-        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_parameters()
-        partition = self.partition
-        parameters = [i.mol.to_array() for i in self._get_phenomena_tear_streams()]
-        # Relaxed variables depend on their last value
-        if self.reaction:
-            parameters.append(partition.conversion)
-        if partition.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
-            parameters.append(partition.B)
-        if partition.T_relaxation_factor and self.specified_variable != 'T': 
-            parameters.append(partition.T)
-        return np.hstack(parameters)
-    
-    def _set_phenomena_tear_parameters(self, parameters):
-        if self.phases != ('g', 'l'): return super()._set_phenomena_tear_parameters(parameters)
-        partition = self.partition
-        N = self.chemicals.size
-        index = 0
-        for i in self._get_phenomena_tear_streams():
-            i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
-        if self.reaction:
-            N = len(partition.conversion)
-            partition.conversion[:] = parameters[index:(index:=index + N)]
-        if partition.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
-            partition.B = parameters[index]
-            index += 1
-        if partition.T_relaxation_factor and self.specified_variable != 'T': 
-            partition.T = parameters[index]
-    
-    def get_output_phenomena_variables(self, phenomena):
-        """
-        Return the names of the variables solved by the equations of a 
-        phenomena in phenomena-based simulation.
-        
-        Parameters
-        ----------
-        phenomena : str
-            Can be 'nonlinearities', 'energy', or 'material'.
-        
-        Notes
-        -----
-        The nonlinearities give the partition coefficients, K, and the 
-        conversion of reactive stages. The temperature, T, and the phase 
-        ratio, B, depend on the phases:
-        
-        * Vapor-liquid: T is given by the nonlinearities (bubble point). B is 
-          given by the energy balance if Q is specified. Otherwise, it is given
-          by the nonlinearities.
-        
-        * Liquid-liquid: B is given by the nonlinearities. T is given by the 
-          energy balance.
-        
-        Specified values are not variables.
-        
-        With only one phase (B is 0 or infinity), neither K nor B are 
-        variables. The composition of the vapor is not a variable either; it 
-        follows from K and the composition of the liquid.
-        
-        """
-        if phenomena == 'material': return ('flows',)
-        specified_variable = self.specified_variable
-        VLE = self.phases == ('g', 'l')
-        if phenomena == 'energy':
-            if specified_variable != 'Q': return ()
-            return ('B',) if VLE else ('T',)
-        elif phenomena == 'nonlinearities':
-            names = []
-            if VLE and specified_variable != 'T': names.append('T')
-            if self.B not in (0, inf):
-                partition_data = self.partition.partition_data
-                if not (partition_data and 'K' in partition_data): names.append('K')
-                if specified_variable != 'B' and not (VLE and specified_variable == 'Q'): names.append('B')
-            if self.reaction: names.append('conversion')
-            return tuple(names)
-        else:
-            raise ValueError(f'invalid phenomena {phenomena!r}')
-    
-    def _get_phenomena_variable(self, name):
-        partition = self.partition
-        if name == 'K':
-            # Chemicals without flow have no effect
-            return np.array(self.K)[partition.outs[1].imol[partition.IDs] != 0]
-        elif name == 'B':
-            return self.B
-        elif name == 'T':
-            return self.T
-        elif name == 'conversion':
-            return np.array(partition.conversion, float)
-        else:
-            return super()._get_phenomena_variable(name)
-    
-    def _set_phenomena_variable(self, name, value):
-        partition = self.partition
-        if name == 'K':
-            self.K[partition.outs[1].imol[partition.IDs] != 0] = value
-        elif name == 'B':
-            self.B = value.item()
-        elif name == 'conversion':
-            partition.conversion[:] = value
-        else:
-            super()._set_phenomena_variable(name, value)
-    
-    def _update_dependent_variables(self):
-        if self.phases != ('g', 'l') or self.B in (0, inf): return
-        # The vapor is in equilibrium with the liquid, y = K * x
-        partition = self.partition
-        IDs = partition.IDs
-        y = self.K * partition.outs[1].imol[IDs]
-        y /= y.sum()
-        for i in self.outs:
-            if i.phase == 'g': i.imol[IDs] = y * i.imol[IDs].sum()
-    
-    def _update_nonlinearities(self):
-        self._update_equilibrium_variables()
-        self._update_reaction_conversion()
-    
-    def _update_equilibrium_variables(self):
-        phases = self.phases
-        if phases == ('g', 'l'):
-            partition = self.partition
-            partition._run_decoupled_KTvle()
-            T = partition.T
-            for i in (*partition.outs, *self.outs): i.T = T
-        elif phases == ('L', 'l'):
-            pass
-            # self.partition._run_lle()
-        else:
-            raise NotImplementedError(f'K for phases {phases} is not yet implemented')
-        
-    def _update_reaction_conversion(self):    
-        if self.reaction and self.phases == ('g', 'l'):
-            self.partition._run_decoupled_reaction()
-    
-    # %% Graph representations and profiling
-    
-    @property
-    def equation_node_names(self): 
-        balances = (
-            'overall_material_balance_node', 
-            'separation_material_balance_node',
-            'energy_balance_node',
-        )
-        if self.phases == ('g', 'l'):
-            phenomenode = 'vle_phenomenode'
-        else: # Assume LLE
-            phenomenode = 'lle_phenomenode'
-        if self.reaction:
-            return (*balances, phenomenode, 'reaction_phenomenode')
-        else:
-            return (*balances, phenomenode)
-    
-    @property
-    def phenomenode(self):
-        return self.vle_phenomenode if self.phases == ('g', 'l') else self.lle_phenomenode
-    
-    def initialize_overall_material_balance_node(self):
-        self.overall_material_balance_node.set_equations(
-            inputs=[*[i.F_node for i in self.ins], self.R_node],
-            outputs=[i.F_node for i in self.outs],
-        )
-    
-    def initialize_reaction_phenomenode(self):
-        # Reaction rates depend on the liquid and its temperature
-        self.reaction_phenomenode.set_equations(
-            inputs=[self.T_node, *[i.F_node for i in self.outs if i.phase == 'l']],
-            outputs=[self.R_node],
-        )
-    
-    def initialize_separation_material_balance_node(self):
-        self.separation_material_balance_node.set_equations(
-            outputs=[i.F_node for i in self.outs],
-            inputs=[self.K_node, self.Phi_node],
-        )
-        
-    def initialize_lle_phenomenode(self):
-        intermediates = [
-            i.F_node for i in self.outs 
-            if hasattr(i.sink, 'lle_phenomenode')
-        ]
-        self.lle_phenomenode.set_equations(
-            inputs=[self.T_node, *[i.F_node for i in self.ins]],
-            outputs=[self.K_node, self.Phi_node, *intermediates],
-            tracked_outputs=[self.K_node, self.Phi_node],
-        )
-    
-    def initialize_vle_phenomenode(self):
-        if self.specified_variable == 'T':
-            self.vle_phenomenode.set_equations(
-                inputs=[self.T_node, *[i.F_node for i in self.outs]],
-                outputs=[self.K_node, self.Phi_node],
-            )
-        else:
-            self.vle_phenomenode.set_equations(
-                inputs=[i.F_node for i in self.outs if i.phase == 'l'],
-                outputs=[self.T_node, self.K_node],
-            )
-            
-    def initialize_energy_balance_node(self):
-        self.energy_balance_node.set_equations(
-            inputs=(
-                self.T_node, # Outlets are at the temperature of the stage
-                *[i.T_node for i in self.ins],
-                *[i.F_node for i in (*self.ins, *self.outs)],
-                *[j for i in self.ins if (j:=i.E_node)]
-            ),
-            outputs=[j for i in self.outs if (j:=i.E_node)],
-        )
-        
-    @property
-    def K_node(self):
-        if hasattr(self, '_K_node'): return self._K_node
-        partition_data = self.partition.partition_data
-        if (self.specified_variable == 'B') and (self.B == 0 or self.B == inf):
-            var = None 
-        elif  (partition_data and 'K' in partition_data):
-            var = None
-        else:
-            var = VariableNode(f"{self.node_tag}.K", lambda: self._by_chemical(self.K))
-        self._K_node = var
-        return var
-    
-    def _by_chemical(self, values):
-        # Tracked arrays cover all chemicals, not only those in the stage
-        chemicals = self.chemicals
-        values = np.array(values, float)
-        if values.size == chemicals.size: return values
-        array = np.zeros(chemicals.size)
-        array[chemicals.indices(self.partition.IDs)] = values
-        return array
-    
-    @property
-    def T_node(self):
-        if hasattr(self, '_T_node'): return self._T_node
-        if self.specified_variable == 'T': 
-            var = None
-        else:
-            var = VariableNode(f"{self.node_tag}.T", lambda: self.T)
-        self._T_node = var
-        return var 
-    
-    @property
-    def R_node(self):
-        if hasattr(self, '_R_node'): return self._R_node
-        if self.reaction:
-            var = VariableNode(f"{self.node_tag}.R", lambda: self._by_chemical(self.partition.conversion))
-        else:
-            var = None
-        self._R_node = var
-        return var
-    
-    @property
-    def Phi_node(self):
-        if hasattr(self, '_Phi_node'): return self._Phi_node
-        if self.phases == ('g', 'l'):
-            self._Phi_node = var = VariableNode(f"{self.node_tag}.Phi", lambda: self.B)
-        else:
-            self._Phi_node = var = VariableNode(f"{self.node_tag}.Phi", lambda: self.B)
-        return var
-    
-    def get_E_node(self, stream):
-        if self.phases == ('g', 'l'):
-            return self.Phi_node
-        else:
-            return self.T_node
-    
-    
-# %%
-
-class PhasePartition(Unit):
-    _N_ins = 1
-    _N_outs = 2
-    strict_infeasibility_check = False
-    conversion_homotopy = 1. # Fraction of the reaction rate in phenomena-based iterations of a system; the rest is the hot start conversion.
-    hot_start_conversion = 0. # Conversion in the sequential run of a system.
-    conversion_relaxation_factor = 0.8
-    S_relaxation_factor = 0
-    B_relaxation_factor = 0
-    K_relaxation_factor = 0
-    T_relaxation_factor = 0
-    gamma_y_relaxation_factor = 0
-    Pphi_relaxation_factor = 0
-    
-    def _init(self, phases, partition_data, top_chemical=None, reaction=None, vlle=False, wt=None):
-        self.partition_data = partition_data
-        self.phases = phases
-        self.top_chemical = top_chemical
-        self.reaction = reaction
-        self.gamma_y = None
-        self.Pphi = None
-        self.IDs = None
-        self.K = None
-        self.B = None
-        self.T = None
-        self.P = None
-        self.Q = None
-        self.X = None
-        self.Y = None
-        self.wt = None
-        self.purity_IDs = None
-        self.specified_variable = None
-        self.conversion = None if reaction is None else SparseVector.from_size(self.chemicals.size)
-        self.vlle = vlle
-        self._equilibrium_point = None
-        self.use_cache = True
-        if phases == ('L', 'g', 'l'):
-            top, bottom = self.outs
-            top.phase = 'g'
-            bottom.phases = ('L', 'l')
-        else:
-            for i, j in zip(self.outs, phases): i.phase = j 
-        
     @property
     def K_model(self):
         if 'K' in self.partition_data:
@@ -2619,7 +1666,7 @@ class PhasePartition(Unit):
     
     def _K_vlle(self, y, x, T, P):
         # K with respect to the overall composition of both liquids, x
-        bubble_point = self.outs[1].get_bubble_point(self.IDs)
+        bubble_point = self.bottom_phase.get_bubble_point(self.IDs)
         x_liquid = bubble_point._lle_phases(x, T, P)[0]
         K = self.K_model(y, x_liquid, T, P)
         present = x > 0
@@ -2628,19 +1675,13 @@ class PhasePartition(Unit):
     
     def _get_mixture(self, linked=True):
         if linked:
-            try:
-                ms = self._linked_multistream 
-            except:
-                self._linked_multistream = ms = tmo.MultiStream.from_streams(self.outs)
-            if self.specified_variable == 'T': ms.T = self.T
-            return ms
+            return self.mixed_outlet
         else:
             try:
                 ms = self._unlinked_multistream
-                ms.copy_like(self._get_mixture())
+                ms.copy_like(self.mixed_outlet)
             except:
-                self._unlinked_multistream = ms = self._get_mixture().copy()
-            if self.specified_variable == 'T': ms.T = self.T
+                self._unlinked_multistream = ms = self.mixed_outlet.copy()
             return ms
     
     def _get_arrays(self):
@@ -2686,14 +1727,14 @@ class PhasePartition(Unit):
     
     def _get_activity_model(self):
         chemicals = self.chemicals
-        index = chemicals.get_lle_indices(sum([i.mol for i in self.ins]).nonzero_keys())
+        index = chemicals.get_lle_indices(self.mixed_feed.mol.nonzero_keys())
         chemicals = chemicals.tuple
         lle_chemicals = [chemicals[i] for i in index]
         return self.thermo.Gamma(lle_chemicals), [i.ID for i in lle_chemicals], index
     
     def _get_fugacity_models(self):
         chemicals = self.chemicals
-        index = chemicals.get_vle_indices(sum([i.mol for i in self.ins]).nonzero_keys())
+        index = chemicals.get_vle_indices(self.mixed_feed.mol.nonzero_keys())
         chemicals = chemicals.tuple
         vle_chemicals = [chemicals[i] for i in index]
         return (equilibrium.GasFugacities(vle_chemicals, thermo=self.thermo),
@@ -2703,7 +1744,7 @@ class PhasePartition(Unit):
     
     def _update_Pphi(self, P=None):
         F_gas, F_liq, IDs, index = self._get_fugacity_models()
-        top, bottom = self.outs
+        top = self.top_phase
         T = self.T
         y = top.mol[index]
         y_sum = y.sum()
@@ -2715,7 +1756,8 @@ class PhasePartition(Unit):
         self.Pphi = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
     
     def _run_decoupled_KPphi(self, P=None):
-        top, bottom = self.outs
+        top = self.top_phase
+        bottom = self.bottom_phase
         F_gas, F_liq, IDs, index = self._get_fugacity_models()
         if P is None: P = self.P
         T = self.T
@@ -2755,7 +1797,8 @@ class PhasePartition(Unit):
         self._set_arrays(IDs, Pphi=Pphi, K=K, x=x, y=y)
     
     def _run_decoupled_Kgamma(self, P=None): # Psuedo-equilibrium
-        top, bottom = self.outs
+        top = self.top_phase
+        bottom = self.bottom_phase
         f_gamma, IDs, index = self._get_activity_model()
         T = self.T
         x = bottom.mol[index]
@@ -2792,8 +1835,8 @@ class PhasePartition(Unit):
         self._set_arrays(IDs, gamma_y=gamma_y, K=K)
         
     def _run_decoupled_B(self, stacklevel=1): # Flash Rashford-Rice
-        if self.feed.isempty(): return # Nothing to split
-        ms = self.feed.copy()
+        if self.mixed_feed.isempty(): return # Nothing to split
+        ms = self.mixed_feed.copy()
         ms.phases = self.phases
         top, bottom = ms
         data = self.partition_data
@@ -2826,13 +1869,14 @@ class PhasePartition(Unit):
     def _run_decoupled_KTvle(self, P=None, 
                              T_relaxation_factor=None,
                              K_relaxation_factor=None): # Bubble point
-        top, bottom = self.outs
+        top = self.top_phase
+        bottom = self.bottom_phase
         if P is not None: top.P = bottom.P = P
         var = self.specified_variable
         if var == 'T':
             # The phase ratio is that of the stage at its specification
             self._run_vle(update=False)
-            for i in self.outs: i.T = self.T
+            self.mixed_outlet.T = self.T
         else:
             flows_specified = var in ('F', 'X', 'Y')
             if flows_specified:
@@ -2858,7 +1902,6 @@ class PhasePartition(Unit):
                 self.T = f * self.T + (1 - f) * p.T
             else:
                 self.T = p.T
-            self._equilibrium_point = p
             self._set_arrays(IDs, K=K_new, x=p.x, y=p.y)
             if len(IDs) < len(self.IDs):
                 # Chemicals without flow are left out of the bubble point.
@@ -2891,7 +1934,8 @@ class PhasePartition(Unit):
     
     def _run_decoupled_reaction(self, P=None, relaxation_factor=None):
         # Always assumes liquid phase reaction (for now)
-        top, bottom = self.outs
+        top = self.top_phase
+        bottom = self.bottom_phase
         f = self.conversion_relaxation_factor if relaxation_factor is None else relaxation_factor
         old = self.conversion
         index = self.chemicals.indices(self.IDs)
@@ -2987,10 +2031,10 @@ class PhasePartition(Unit):
             'P': self.P if P is None else P,
             'wt': self.wt,
         }
-        if self.reaction: kwargs['liquid_conversion'] = self.reaction.conversion_handle(self.outs[1])
+        if self.reaction: kwargs['liquid_conversion'] = self.reaction.conversion_handle(self.bottom_phase)
         ms.vle(**kwargs)
         index = ms.vle._index
-        if self.reaction: conversion = ms.mol - self.feed.mol
+        if self.reaction: conversion = ms.mol - self.mixed_feed.mol
         IDs = ms.chemicals.IDs
         IDs = tuple([IDs[i] for i in index])
         L_mol = ms.imol['l', IDs]
@@ -3026,23 +2070,857 @@ class PhasePartition(Unit):
     def _simulation_error(self):
         cache = self.T, self.B, copy(self.K), copy(self.conversion), copy(self.S), copy(self.gamma_y)
         um = getattr(self, '_unlinked_multistream', None)
-        m = getattr(self, '_linked_multistream', None)
+        mixed_outlet = self.mixed_outlet
         if um is not None: self._unlinked_multistream = copy(um)
-        if m is not None: self._linked_multistream = copy(m)
+        self.mixed_outlet = copy(mixed_outlet)
         error = super()._simulation_error()
         self.T, self.B, self.K, self.conversion, self.S, self.gamma_y = cache
         if um is not None: self._unlinked_multistream = um
-        if m is not None: self._linked_multistream = m
+        self.mixed_outlet = mixed_outlet
         return error
     
+    
+    # %% Modular simulation
+    
     def _run(self):
-        mixture = self._get_mixture()
-        mixture.copy_like(self.feed)
+        # Mix the inlets
+        mixed_feed = self.mixed_feed
+        if self.specified_variable == 'T':
+            mixed_feed.phase = 'l'
+            mixed_feed.mol = sum([i.mol for i in self.ins])
+            mixed_feed.T = self.T
+        else:
+            mixed_feed.mix_from(self.ins)
+        # Partition the mixed feed into the top and bottom phases
+        self._get_mixture().copy_like(mixed_feed)
         if self.phases == ('g', 'l'):
             self._run_vle()
         else:
             self._run_lle()
+        # Split the side draws from the phases
+        self._split_side_draws()
+        self._update_separation_factors()
+        
+    def _update_separation_factors(self, f=None):
+        IDs = self.IDs
+        if self.B == inf:
+            self.S = np.ones(len(IDs)) * inf
+        elif self.B == 0: 
+            self.S = np.zeros(len(IDs))
+        else:
+            K = self.K
+            B = self.B
+            S = K * B
+            if f is None: f = self.S_relaxation_factor
+            if f == 0:
+                self.S = S
+            else:
+                self.S = np.exp((1 - f) * np.log(S) + f * np.log(self.S)) if f else S
+    
+    # %% Equation-oriented simulation
+    
+    def _stage_data(self, x, H_feed, mol_feed, H_magnitude, H_model):
+        IDs = self.IDs
+        P = self.P
+        phase_top, phase_bot = self.phases
+        N_chemicals = len(IDs)
+        mol_top = x[:N_chemicals]
+        T = x[N_chemicals]
+        mol_bot = x[-N_chemicals:]
+        Htop = H_model(phase_top, mol_top, T, P) / H_magnitude
+        Hbot = H_model(phase_bot, mol_bot, T, P) / H_magnitude
+        # The duty adds to the enthalpy of the feed, so that it is scaled 
+        # like all other enthalpies in the energy balance
+        if self.specified_variable == 'Q': H_feed = H_feed + self.Q
+        return StageData(
+            T=T,
+            top=InterstageData(Htop, mol_top, self.top_split),
+            bottom=InterstageData(Hbot, mol_bot, self.bottom_split),
+            feed=FeedData(H_feed / H_magnitude, mol_feed),
+        )
+    
+    def _jacobian_data(self, x, H_magnitude, mixture, tC_model, bC_model, tmol, bmol):
+        IDs = self.IDs
+        chemicals = self.chemicals[IDs]
+        P = self.P
+        phase_top, phase_bot = self.phases
+        N_chemicals = len(IDs)
+        mol_top = x[:N_chemicals]
+        T = x[N_chemicals]
+        mol_bot = x[-N_chemicals:]
+        # dEdx = jacobian(self._equilibrium_residuals_vectorized, x).df
+        dEdx = approx_derivative(self._equilibrium_residuals_vectorized, x)
+        htop = np.array([i.H(phase_top, T, P) for i in chemicals]) 
+        hbot = np.array([i.H(phase_bot, T, P) for i in chemicals])
+        if hasattr(mixture, 'active_eos'):
+            try:
+                mixture.active_eos[phase_top] = mixture.eos_args(phase_top, mol_top, T, P)
+                mixture.active_eos[phase_bot] = mixture.eos_args(phase_bot, mol_bot, T, P)
+                Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
+                Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
+                htop += mixture.dh_dep_dzs(phase_top, mol_top, T, P)
+                hbot += mixture.dh_dep_dzs(phase_bot, mol_bot, T, P)
+            finally:
+                mixture.active_eos.clear()
+        elif hasattr(mixture, 'dh_dep_dzs'):
+            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
+            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
+            htop += mixture.dh_dep_dzs(phase_top, mol_top, T, P)
+            hbot += mixture.dh_dep_dzs(phase_bot, mol_bot, T, P)
+        elif mixture.include_excess_energies:
+            htop += np.array([i.H_excess(phase_top, T, P) for i in chemicals]) 
+            hbot += np.array([i.H_excess(phase_bot, T, P) for i in chemicals])
+            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
+            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
+        else:
+            Ctop = mixture.Cn(phase_top, mol_top, T, P) / H_magnitude
+            Cbot = mixture.Cn(phase_bot, mol_bot, T, P) / H_magnitude
+        htop /= H_magnitude
+        hbot /= H_magnitude
+        # Derivatives of the specification residual (see `_energy_balance_residual`)
+        variable = self.specified_variable
+        dSpecdFtop = np.zeros(N_chemicals)
+        dSpecdFbot = np.zeros(N_chemicals)
+        dSpecdT = 0.
+        if variable == 'T':
+            dSpecdT = -1.
+        elif variable == 'B':
+            dSpecdFtop[:] = 1.
+            dSpecdFbot[:] = -self.B
+        elif variable == 'W':
+            MW = np.array([i.MW for i in chemicals])
+            dSpecdFtop[:] = MW
+            dSpecdFbot[:] = -self.W * MW
+        elif variable == 'F':
+            if self.wt:
+                dSpecdFbot[:] = -np.array([i.MW for i in chemicals])
+            else:
+                dSpecdFbot[:] = -1.
+        JD = JacobianData(
+            dEdx=dEdx,
+            dHdFtop=htop,
+            dHdFbot=hbot,
+            dHdTtop=Ctop + tC_model(phase_top, tmol, T, P),
+            dHdTbot=Cbot + bC_model(phase_bot, bmol, T, P),
+            split_top=self.top_split,
+            split_bot=self.bottom_split,
+            variable=variable,
+            dSpecdFtop=dSpecdFtop,
+            dSpecdFbot=dSpecdFbot,
+            dSpecdT=dSpecdT,
+        )
+        return JD
+    
+    @property
+    def _equilibrium_residuals_vectorized(self):
+        try:
+            return self._vectorized_equilibrium_residuals
+        except:
+            K_model = self.K_model
+            P = self.P
+            def residuals(x):
+                N_chemicals = (x.size - 1) // 2
+                mol_top = x[:N_chemicals]
+                mol_bottom = x[-N_chemicals:]
+                T = x[N_chemicals]
+                bulk_top = mol_top.sum()
+                bulk_bottom = mol_bottom.sum()
+                if bulk_top and bulk_bottom:
+                    y = mol_top / bulk_top
+                    x = mol_bottom / bulk_bottom
+                    K = K_model(y, x, T, P)
+                    eq_mol_top = K * mol_bottom * bulk_top / bulk_bottom
+                    error = eq_mol_top - mol_top
+                elif self.B == 0 or bulk_top:
+                    error = -mol_top
+                else:
+                    error = mol_bottom
+                return 0.1 * error
+            self._vectorized_equilibrium_residuals = lambda x: np.apply_along_axis(residuals, axis=0, arr=x)
+            return self._vectorized_equilibrium_residuals
+    
+    def _equilibrium_residuals(self, center):
+        T = center.T
+        mol_top = center.top.mol
+        mol_bottom = center.bottom.mol
+        bulk_top = mol_top.sum()
+        bulk_bottom = mol_bottom.sum()
+        if bulk_top and bulk_bottom:
+            y = mol_top / bulk_top
+            x = mol_bottom / bulk_bottom
+            if self.vlle:
+                K = self._K_vlle(y, x, T, self.P)
+            else:
+                K = self.K_model(y, x, T, self.P)
+            eq_mol_top = K * mol_bottom * bulk_top / bulk_bottom
+            error = eq_mol_top - mol_top
+        elif self.B == 0 or bulk_top:
+            error = -mol_top
+        else:
+            error = mol_bottom
+        return 0.1 * error
+    
+    def _material_balance_residuals(self, upper, center, lower):
+        mol_out = center.top.mol + center.bottom.mol
+        mol_in = center.feed.mol.copy()
+        inlets = []
+        if upper: inlets.append(upper.bottom)
+        if lower: inlets.append(lower.top)
+        for inlet in inlets:
+            if inlet.split:
+                mol_in += (1 - inlet.split) * inlet.mol
+            else:
+                mol_in += inlet.mol
+        return mol_out - mol_in
+    
+    def _energy_balance_residual(self, upper, center, lower, MW):
+        var = self.specified_variable
+        if var == 'Q':
+            H_out = (center.top.H + center.bottom.H) 
+            H_in = center.feed.H
+            inlets = []
+            if upper: inlets.append(upper.bottom)
+            if lower: inlets.append(lower.top)
+            for i in inlets:
+                H_in += (1 - i.split) * i.H
+            return H_out - H_in # The duty is in the enthalpy of the feed
+        elif var == 'T':
+            return self.T - center.T
+        elif var == 'B':
+            return center.top.mol.sum() - center.bottom.mol.sum() * self.B
+        elif var == 'W':
+            return (center.top.mol * MW).sum() - (center.bottom.mol * MW).sum() * self.W
+        elif var == 'F':
+            if self.wt:
+                F = (center.bottom.mol * MW).sum()
+                return self.F * self._bulk_feed_wt - F
+            else:
+                F = center.bottom.mol.sum()
+                return self.F * self._bulk_feed - F
+        elif var == 'X' or var == 'Y':
+            # Specified chemicals in the phase minus the specified fraction of the phase
+            IDs = self.IDs
+            mol = center.bottom.mol if var == 'X' else center.top.mol
+            if self.wt: mol = mol * MW
+            return mol[[IDs.index(i) for i in self.purity_IDs if i in IDs]].sum() - getattr(self, var) * mol.sum()
+        else:
+            raise RuntimeError('unknown specification')
+    
+    def _get_point(self, x=None):
+        IDs = self.IDs
+        N_chemicals = len(IDs)
+        if x is None:
+            x = np.zeros(N_chemicals * 2 + 1)
+        top = self.top_phase
+        x[:N_chemicals] = top.imol[IDs]
+        x[N_chemicals] = self.T
+        x[-N_chemicals:] = bottom.imol[IDs]
+        return x
+    
+    def _set_point(self, x):
+        index = self._eq_index
+        N_chemicals = self._N_chemicals
+        top = self.top_phase
+        top.mol[index] = mol_top = x[:N_chemicals]
+        if self.specified_variable != 'T':
+            self.T = top.T = bottom.T = x[N_chemicals]
+        bottom.mol[index] = mol_bot = x[-N_chemicals:]
+        if self.specified_variable not in 'BW':
+            bulk_bot = mol_bot.sum()
+            if bulk_bot:
+                self.B = mol_top.sum() / bulk_bot
+            else:
+                self.B = float('inf')
+        mask = mol_bot == 0
+        if mask.any():
+            mol_bot = mol_bot.copy()
+            mol_bot[mask] = 1e-32
+        self.S = mol_top / mol_bot
+        if self.B == 0: 
+            self.K = np.zeros(N_chemicals)
+        else:
+            self.K = self.S / self.B
+        self._split_side_draws()
 
+    # %% Phenomena-based simulation
+    
+    @property
+    def composition_sensitive(self):
+        return self.phases == ('L', 'l')
+    
+    def _update_energy_coefficient(self, stream, coefficients):
+        if self.specified_variable == 'Q' and self.phases == ('L', 'l'):
+            C = stream.C
+            coefficients[self, 'T'] = -C
+            H_ref = C * self.T
+        else:
+            H_ref = 0
+        return H_ref
+    
+    def _create_energy_balance_equations(self):
+        if self.specified_variable != 'Q': return []
+        fresh_inlets, process_inlets, equations = self._begin_energy_equations()
+        if self.reaction: # Enthalpies include the heat of formation
+            Q = self.Q + sum([i.H + i.Hf for i in fresh_inlets])
+            coeff = {(i, 'F_mol'): i.h + i.hf for i in self.outs}
+        else:
+            Q = self.Q + sum([i.H for i in fresh_inlets])
+            coeff = {(i, 'F_mol'): i.h for i in self.outs}
+        if self.phases == ('L', 'l'):
+            coeff[self, 'T'] = C = sum([i.C for i in self.outs])
+            Q += C * self.T
+        for i in process_inlets: 
+            if i.isempty(): continue
+            if self.reaction:
+                coeff[i, 'F_mol'] = -i.h - i.hf
+            else:
+                coeff[i, 'F_mol'] = -i.h
+            Q -= i._update_energy_coefficient(coeff)
+        return [(coeff, Q)]
+    
+    def _create_bulk_balance_equations(self):
+        top_split = self.top_split
+        bottom_split = self.bottom_split
+        fresh_inlets, process_inlets, equations = self._begin_bulk_equations()
+        top, bottom, *_ = self.outs
+        top_side_draw = self.top_side_draw
+        bottom_side_draw = self.bottom_side_draw
+
+        # # Overall flows
+        eq_overall = {}
+        reaction = self.reaction
+        if reaction: # Reactive liquid
+            # As in the material balance, the chemicals consumed react in 
+            # proportion to the flow of the liquid:
+            # outs - ins + consumed / liquid * liquid outs = fresh + produced
+            conversion = self.conversion
+            liquid = self.bottom_phase.mol.to_array()
+            predetermined_flow = sum([i.F_mol for i in fresh_inlets])
+            rhs = predetermined_flow + conversion[conversion > 0].sum()
+            for i in self.outs: eq_overall[i, 'F_mol'] = 1
+            liquid_coefficient = 1 - conversion[conversion < 0].sum() / liquid.sum()
+            eq_overall[bottom, 'F_mol'] = liquid_coefficient
+            if bottom_side_draw: eq_overall[bottom_side_draw, 'F_mol'] = liquid_coefficient
+            for i in process_inlets: eq_overall[i, 'F_mol'] = -1
+            equations.append(
+                (eq_overall, rhs)
+            )
+        else:
+            for i in self.outs: eq_overall[i, 'F_mol'] = 1
+            for i in process_inlets:
+                if i in eq_overall: del eq_overall[i, 'F_mol']
+                else: eq_overall[i, 'F_mol'] = -1
+            equations.append(
+                (eq_overall, sum([i.F_mol for i in fresh_inlets]))
+            )
+        if self.specified_variable != 'Q' or self.phases == ('L', 'l'):
+            eq_outs = {}
+            # The phase ratio is by chemicals in equilibrium; chemicals 
+            # that are not in equilibrium stay in their phase
+            IDs = self.IDs
+            B = self.B
+            top_flow = self.top_phase.F_mol
+            bottom_flow = self.bottom_phase.F_mol
+            if IDs:
+                top_equilibrium = self.top_phase.imol[IDs].sum()
+                bottom_equilibrium = self.bottom_phase.imol[IDs].sum()
+                equilibrium = top_equilibrium + bottom_equilibrium
+                top_flow -= top_equilibrium
+                bottom_flow -= bottom_equilibrium
+                if B == inf:
+                    top_flow += equilibrium
+                elif equilibrium:
+                    top_flow += B * equilibrium / (1 + B)
+                    bottom_flow += equilibrium / (1 + B)
+                else: # Without flow, only the ratio is known
+                    top_flow += B
+                    bottom_flow += 1
+            # Top to bottom flow: top * bottom_flow = bottom * top_flow
+            if top_split == 1:
+                if bottom_split == 1:
+                    eq_outs[top_side_draw, 'F_mol'] = -bottom_flow
+                    eq_outs[bottom_side_draw, 'F_mol'] = top_flow
+                else:
+                    eq_outs[top_side_draw, 'F_mol'] = (bottom_split - 1) * bottom_flow
+                    eq_outs[bottom, 'F_mol'] = top_flow
+            elif bottom_split == 1:
+                eq_outs[top, 'F_mol'] = -bottom_flow
+                eq_outs[bottom_side_draw, 'F_mol'] = top_flow * (1 - top_split) 
+            else:
+                eq_outs[top, 'F_mol'] = (bottom_split - 1) * bottom_flow
+                eq_outs[bottom, 'F_mol'] = top_flow * (1 - top_split) 
+            equations.append(
+                (eq_outs, 0)
+            )
+            # Top split flows
+            if top_side_draw:
+                if top_split == 1:
+                    eq_top_split = {
+                        (top, 'F_mol'): 1,
+                    }
+                else:
+                    eq_top_split = {
+                        (top_side_draw, 'F_mol'): 1,
+                        (top, 'F_mol'): -top_split / (1 - top_split),
+                    }
+                equations.append(
+                    (eq_top_split, 0)
+                )
+            # Bottom split flows
+            if bottom_side_draw:
+                if bottom_split == 1:
+                    eq_bottom_split = {
+                        (bottom, 'F_mol'): 1,
+                    }
+                else:
+                    eq_bottom_split = {
+                        (bottom_side_draw, 'F_mol'): 1,
+                        (bottom, 'F_mol'): -bottom_split / (1 - bottom_split),
+                    }
+                equations.append(
+                    (eq_bottom_split, 0)
+                )
+        return equations
+    
+    def _create_material_balance_equations(self, composition_sensitive):
+        self._update_separation_factors()
+        chemicals = self.chemicals
+        pIDs = self.IDs
+        IDs = chemicals.IDs
+        if pIDs != IDs:
+            S = np.ones(chemicals.size)
+            index = [IDs.index(i) for i in pIDs]
+            for i, j in zip(index, self.S): S[i] = j
+            pIDs = set(pIDs)
+            data = self.partition_data
+            if data:
+                top = data.get('extract_chemicals') or data.get('top_chemicals', ())
+                bottom = data.get('raffinate_chemicals') or data.get('bottom_chemicals', ())
+                for i in top: S[chemicals.index(i)] = inf
+                for i in bottom: S[chemicals.index(i)] = 0
+                pIDs.update(top)
+                pIDs.update(bottom)
+            for index, ID in enumerate(IDs):
+                if ID in pIDs: continue
+                top = self.top_phase.mol[index]
+                bottom = self.bottom_phase.mol[index]
+                if top:
+                    if bottom:
+                        S[index] =  top / bottom
+                    else:
+                        S[index] =  inf
+                else:
+                    S[index] =  0
+        else:
+            S = self.S.copy()
+        top_split = self.top_split
+        bottom_split = self.bottom_split
+        fresh_inlets, process_inlets, equations = self._begin_material_equations(composition_sensitive)
+        top, bottom, *_ = self.outs
+        top_side_draw = self.top_side_draw
+        bottom_side_draw = self.bottom_side_draw
+        N = self.chemicals.size
+        ones = np.ones(N)
+        minus_ones = -ones
+        zeros = np.zeros(N)
+        
+        # # Overall flows
+        eq_overall = {}
+        reaction = self.reaction
+        if reaction: # Reactive liquid
+            # Each chemical consumed reacts in proportion to its flow in the 
+            # liquid, so that its flow cannot become negative (linearization 
+            # of the sinks of always-positive variables; Patankar, S. V. 
+            # Numerical Heat Transfer and Fluid Flow; Hemisphere, 1980). 
+            # Chemicals produced are sources:
+            # outs - ins + consumed / liquid * liquid outs = fresh + produced
+            conversion = self.conversion
+            liquid = self.bottom_phase.mol.to_array()
+            consumed = conversion < 0
+            liquid_coefficients = ones.copy()
+            liquid_coefficients[consumed] -= conversion[consumed] / liquid[consumed]
+            predetermined_flow = SparseVector.from_dict(sum_sparse_vectors([i.mol for i in fresh_inlets]), size=N)
+            rhs = predetermined_flow + np.maximum(conversion, 0.)
+            for i in self.outs: eq_overall[i] = ones
+            eq_overall[bottom] = liquid_coefficients
+            if bottom_side_draw: eq_overall[bottom_side_draw] = liquid_coefficients
+            for i in process_inlets: eq_overall[i] = minus_ones
+            equations.append(
+                (eq_overall, rhs)
+            )
+        else:
+            for i in self.outs: eq_overall[i] = ones
+            for i in process_inlets:
+                if i in eq_overall: del eq_overall[i]
+                else: eq_overall[i] = minus_ones
+            equations.append(
+                (eq_overall, sum([i.mol for i in fresh_inlets], zeros))
+            )
+        
+        # Top to bottom flows
+        eq_outs = {}
+        infmask = ~np.isfinite(S)
+        S[infmask] = 1
+        if top_split == 1:
+            if bottom_split == 1:
+                eq_outs[top_side_draw] = -ones
+                eq_outs[bottom_side_draw] = S
+            else:
+                eq_outs[top_side_draw] = -ones * (1 - bottom_split)
+                eq_outs[bottom] = S
+        elif bottom_split == 1:
+            eq_outs[top] = coef = -ones
+            eq_outs[bottom_side_draw] = S * (1 - top_split) 
+            coef[infmask] = 0
+        else:
+            eq_outs[top] = coef = -ones * (1 - bottom_split)
+            eq_outs[bottom] = S * (1 - top_split) 
+            coef[infmask] = 0
+        equations.append(
+            (eq_outs, zeros)
+        )
+        # Top split flows
+        if top_side_draw:
+            if top_split == 1:
+                eq_top_split = {
+                    top: ones,
+                }
+            else:
+                eq_top_split = {
+                    top_side_draw: ones,
+                    top: -top_split / (1 - top_split),
+                }
+            equations.append(
+                (eq_top_split, zeros)
+            )
+        # Bottom split flows
+        if bottom_side_draw:
+            if bottom_split == 1:
+                eq_bottom_split = {
+                    bottom: ones,
+                }
+            else:
+                eq_bottom_split = {
+                    bottom_side_draw: ones,
+                    bottom: -bottom_split / (1 - bottom_split),
+                }
+            equations.append(
+                (eq_bottom_split, zeros)
+            )
+        return equations
+    
+    def _reset_bulk_variable(self):
+        self._update_internal_streams()
+        if self.specified_variable != 'B' and self.phases != ('L', 'l'):
+            top = self.top_phase
+            bottom = self.bottom_phase
+            IDs = self.IDs
+            F_mol_top = top.imol[IDs].sum()
+            F_mol_bottom = bottom.imol[IDs].sum()
+            if F_mol_bottom:
+                self._update_B(F_mol_top / F_mol_bottom)
+            elif F_mol_top:
+                self._update_B(1e3)
+            else:
+                pass
+            
+    def _update_variable(self, variable, value):
+        if variable == 'T':
+            self.T = value
+            self.mixed_outlet.T = value
+            for i in self.outs: i.T = value
+        else:
+            raise ValueError('cannot update variable')
+            
+    def _update_composition_parameters(self):
+        data = self.partition_data
+        if data and 'K' in data: return
+        self._run_decoupled_Kgamma()
+    
+    def _update_net_flow_parameters(self):
+        self.mixed_feed.mix_from(self.ins, energy_balance=False)
+        self._run_decoupled_B()
+    
+    def _get_phenomena_tear_streams(self):
+        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_streams()
+        top, bottom, *_ = self.outs
+        streams = [i for i in self.ins if i.material_equations]
+        # The bubble point of the liquid gives the temperature, the partition 
+        # coefficients, and the composition of the vapor
+        streams.append(bottom)
+        if self.bottom_split: streams.append(self.bottom_side_draw)
+        # The flow rates of the vapor are only needed for specifications on 
+        # the flow rates of the phases, reaction rates that depend on the 
+        # liquid holdup, other units, and chemicals not in equilibrium
+        if (self.specified_variable in ('F', 'X', 'Y', 'T')
+            or hasattr(self, 'liquid_holdup_volume')
+            or top.sink and top.sink.owner is not self.owner
+            or any([i.ID not in self.IDs for i in top.available_chemicals])):
+            streams.append(top)
+            if self.top_split: streams.append(self.top_side_draw)
+        return streams
+    
+    def _get_phenomena_tear_parameters(self):
+        if self.phases != ('g', 'l'): return super()._get_phenomena_tear_parameters()
+        parameters = [i.mol.to_array() for i in self._get_phenomena_tear_streams()]
+        # Relaxed variables depend on their last value
+        if self.reaction:
+            parameters.append(self.conversion)
+        if self.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
+            parameters.append(self.B)
+        if self.T_relaxation_factor and self.specified_variable != 'T': 
+            parameters.append(self.T)
+        return np.hstack(parameters)
+    
+    def _set_phenomena_tear_parameters(self, parameters):
+        if self.phases != ('g', 'l'): return super()._set_phenomena_tear_parameters(parameters)
+        N = self.chemicals.size
+        index = 0
+        for i in self._get_phenomena_tear_streams():
+            i.mol[:] = np.maximum(parameters[index:(index:=index + N)], 0.)
+        if self.reaction:
+            N = len(self.conversion)
+            self.conversion[:] = parameters[index:(index:=index + N)]
+        if self.B_relaxation_factor and self.specified_variable not in ('B', 'W'): 
+            self.B = parameters[index]
+            index += 1
+        if self.T_relaxation_factor and self.specified_variable != 'T': 
+            self.T = parameters[index]
+    
+    def get_output_phenomena_variables(self, phenomena):
+        """
+        Return the names of the variables solved by the equations of a 
+        phenomena in phenomena-based simulation.
+        
+        Parameters
+        ----------
+        phenomena : str
+            Can be 'nonlinearities', 'energy', or 'material'.
+        
+        Notes
+        -----
+        The nonlinearities give the partition coefficients, K, and the 
+        conversion of reactive stages. The temperature, T, and the phase 
+        ratio, B, depend on the phases:
+        
+        * Vapor-liquid: T is given by the nonlinearities (bubble point). B is 
+          given by the energy balance if Q is specified. Otherwise, it is given
+          by the nonlinearities.
+        
+        * Liquid-liquid: B is given by the nonlinearities. T is given by the 
+          energy balance.
+        
+        Specified values are not variables.
+        
+        With only one phase (B is 0 or infinity), neither K nor B are 
+        variables. The composition of the vapor is not a variable either; it 
+        follows from K and the composition of the liquid.
+        
+        """
+        if phenomena == 'material': return ('flows',)
+        specified_variable = self.specified_variable
+        VLE = self.phases == ('g', 'l')
+        if phenomena == 'energy':
+            if specified_variable != 'Q': return ()
+            return ('B',) if VLE else ('T',)
+        elif phenomena == 'nonlinearities':
+            names = []
+            if VLE and specified_variable != 'T': names.append('T')
+            if self.B not in (0, inf):
+                partition_data = self.partition_data
+                if not (partition_data and 'K' in partition_data): names.append('K')
+                if specified_variable != 'B' and not (VLE and specified_variable == 'Q'): names.append('B')
+            if self.reaction: names.append('conversion')
+            return tuple(names)
+        else:
+            raise ValueError(f'invalid phenomena {phenomena!r}')
+    
+    def _get_phenomena_variable(self, name):
+        if name == 'K':
+            # Chemicals without flow have no effect
+            return np.array(self.K)[self.bottom_phase.imol[self.IDs] != 0]
+        elif name == 'B':
+            return self.B
+        elif name == 'T':
+            return self.T
+        elif name == 'conversion':
+            return np.array(self.conversion, float)
+        else:
+            return super()._get_phenomena_variable(name)
+    
+    def _set_phenomena_variable(self, name, value):
+        if name == 'K':
+            self.K[self.bottom_phase.imol[self.IDs] != 0] = value
+        elif name == 'B':
+            self.B = value.item()
+        elif name == 'conversion':
+            self.conversion[:] = value
+        else:
+            super()._set_phenomena_variable(name, value)
+    
+    def _update_dependent_variables(self):
+        if self.phases != ('g', 'l') or self.B in (0, inf): return
+        # The vapor is in equilibrium with the liquid, y = K * x
+        IDs = self.IDs
+        y = self.K * self.bottom_phase.imol[IDs]
+        y /= y.sum()
+        for i in self.outs:
+            if i.phase == 'g': i.imol[IDs] = y * i.imol[IDs].sum()
+    
+    def _update_nonlinearities(self):
+        self._update_equilibrium_variables()
+        self._update_reaction_conversion()
+    
+    def _update_equilibrium_variables(self):
+        phases = self.phases
+        if phases == ('g', 'l'):
+            self._run_decoupled_KTvle()
+            self.mixed_outlet.T = self.T
+            for i in self.outs: i.T = self.T
+        elif phases == ('L', 'l'):
+            pass
+            # self._run_lle()
+        else:
+            raise NotImplementedError(f'K for phases {phases} is not yet implemented')
+        
+    def _update_reaction_conversion(self):    
+        if self.reaction and self.phases == ('g', 'l'):
+            self._run_decoupled_reaction()
+    
+    # %% Graph representations and profiling
+    
+    @property
+    def equation_node_names(self): 
+        balances = (
+            'overall_material_balance_node', 
+            'separation_material_balance_node',
+            'energy_balance_node',
+        )
+        if self.phases == ('g', 'l'):
+            phenomenode = 'vle_phenomenode'
+        else: # Assume LLE
+            phenomenode = 'lle_phenomenode'
+        if self.reaction:
+            return (*balances, phenomenode, 'reaction_phenomenode')
+        else:
+            return (*balances, phenomenode)
+    
+    @property
+    def phenomenode(self):
+        return self.vle_phenomenode if self.phases == ('g', 'l') else self.lle_phenomenode
+    
+    def initialize_overall_material_balance_node(self):
+        self.overall_material_balance_node.set_equations(
+            inputs=[*[i.F_node for i in self.ins], self.R_node],
+            outputs=[i.F_node for i in self.outs],
+        )
+    
+    def initialize_reaction_phenomenode(self):
+        # Reaction rates depend on the liquid and its temperature
+        self.reaction_phenomenode.set_equations(
+            inputs=[self.T_node, *[i.F_node for i in self.outs if i.phase == 'l']],
+            outputs=[self.R_node],
+        )
+    
+    def initialize_separation_material_balance_node(self):
+        self.separation_material_balance_node.set_equations(
+            outputs=[i.F_node for i in self.outs],
+            inputs=[self.K_node, self.Phi_node],
+        )
+        
+    def initialize_lle_phenomenode(self):
+        intermediates = [
+            i.F_node for i in self.outs 
+            if hasattr(i.sink, 'lle_phenomenode')
+        ]
+        self.lle_phenomenode.set_equations(
+            inputs=[self.T_node, *[i.F_node for i in self.ins]],
+            outputs=[self.K_node, self.Phi_node, *intermediates],
+            tracked_outputs=[self.K_node, self.Phi_node],
+        )
+    
+    def initialize_vle_phenomenode(self):
+        if self.specified_variable == 'T':
+            self.vle_phenomenode.set_equations(
+                inputs=[self.T_node, *[i.F_node for i in self.outs]],
+                outputs=[self.K_node, self.Phi_node],
+            )
+        else:
+            self.vle_phenomenode.set_equations(
+                inputs=[i.F_node for i in self.outs if i.phase == 'l'],
+                outputs=[self.T_node, self.K_node],
+            )
+            
+    def initialize_energy_balance_node(self):
+        self.energy_balance_node.set_equations(
+            inputs=(
+                self.T_node, # Outlets are at the temperature of the stage
+                *[i.T_node for i in self.ins],
+                *[i.F_node for i in (*self.ins, *self.outs)],
+                *[j for i in self.ins if (j:=i.E_node)]
+            ),
+            outputs=[j for i in self.outs if (j:=i.E_node)],
+        )
+        
+    @property
+    def K_node(self):
+        if hasattr(self, '_K_node'): return self._K_node
+        partition_data = self.partition_data
+        if (self.specified_variable == 'B') and (self.B == 0 or self.B == inf):
+            var = None 
+        elif  (partition_data and 'K' in partition_data):
+            var = None
+        else:
+            var = VariableNode(f"{self.node_tag}.K", lambda: self._by_chemical(self.K))
+        self._K_node = var
+        return var
+    
+    def _by_chemical(self, values):
+        # Tracked arrays cover all chemicals, not only those in the stage
+        chemicals = self.chemicals
+        values = np.array(values, float)
+        if values.size == chemicals.size: return values
+        array = np.zeros(chemicals.size)
+        array[chemicals.indices(self.IDs)] = values
+        return array
+    
+    @property
+    def T_node(self):
+        if hasattr(self, '_T_node'): return self._T_node
+        if self.specified_variable == 'T': 
+            var = None
+        else:
+            var = VariableNode(f"{self.node_tag}.T", lambda: self.T)
+        self._T_node = var
+        return var 
+    
+    @property
+    def R_node(self):
+        if hasattr(self, '_R_node'): return self._R_node
+        if self.reaction:
+            var = VariableNode(f"{self.node_tag}.R", lambda: self._by_chemical(self.conversion))
+        else:
+            var = None
+        self._R_node = var
+        return var
+    
+    @property
+    def Phi_node(self):
+        if hasattr(self, '_Phi_node'): return self._Phi_node
+        if self.phases == ('g', 'l'):
+            self._Phi_node = var = VariableNode(f"{self.node_tag}.Phi", lambda: self.B)
+        else:
+            self._Phi_node = var = VariableNode(f"{self.node_tag}.Phi", lambda: self.B)
+        return var
+    
+    def get_E_node(self, stream):
+        if self.phases == ('g', 'l'):
+            return self.Phi_node
+        else:
+            return self.T_node
+    
+    
+# %%
 
 def bounded_least_squares(f, x, N_fractions, maxiter=50, xtol=5e-8, rtol=0., args=(), **kwargs):
     # Solve x = f(x) by least squares; the first variables are fractions (between 0 and 1)
@@ -3447,7 +3325,7 @@ class MultiStageEquilibrium(Unit):
                 elif specified_variable == 'F':
                     stage_specifications[n] = ('Flow', stage.F)
                 elif specified_variable in 'XY':
-                    stage_specifications[n] = (specified_variable, (stage.partition.purity_IDs, getattr(stage, specified_variable)))
+                    stage_specifications[n] = (specified_variable, (stage.purity_IDs, getattr(stage, specified_variable)))
                 if stage.reaction is not None:
                     stage_reactions[n] = stage.reaction
             outs = [*outs, *top_side_draws_outs, *bottom_side_draws_outs]
@@ -3616,7 +3494,6 @@ class MultiStageEquilibrium(Unit):
         self._bsplit = 1 - bottom_splits
         self._neg_asplit = top_splits - 1
         self._neg_bsplit = bottom_splits - 1
-        self.partitions = [i.partition for i in stages]
         self.top_chemical = top_chemical
         self.partition_data = partition_data
         self.feed_stages = feed_stages
@@ -3704,17 +3581,16 @@ class MultiStageEquilibrium(Unit):
         if self.stage_reactions:
             x_old = self._get_point()
             conversion = self._conversion.copy() # Without the homotopy parameter
-            rf = bst.PhasePartition.conversion_relaxation_factor
+            rf = StageEquilibrium.conversion_relaxation_factor
             try:
-                bst.PhasePartition.conversion_relaxation_factor = 0
+                StageEquilibrium.conversion_relaxation_factor = 0
                 self._set_point(x)
                 self.update_liquid_holdup() # Finds liquid volume at each stage
-                partitions = self.partitions
                 for n in self.stage_reactions:
-                    partitions[n]._run_decoupled_reaction()
+                    stages[n]._run_decoupled_reaction()
                 feed_flows = self.feed_flows + self._conversion
             finally:
-                bst.PhasePartition.conversion_relaxation_factor = rf
+                StageEquilibrium.conversion_relaxation_factor = rf
                 self._set_point(x_old)
                 self._conversion[:] = conversion
         else:
@@ -3777,8 +3653,8 @@ class MultiStageEquilibrium(Unit):
     
     # %% Decoupled phenomena equation oriented simulation
     
-    def _update_auxiliaries(self):
-        for i in self.stages: i._update_auxiliaries()
+    def _update_internal_streams(self):
+        for i in self.stages: i._update_internal_streams()
     
     def _update_bulk_feed(self):
         # Flow rate specifications are fractions of the feed
@@ -3786,11 +3662,11 @@ class MultiStageEquilibrium(Unit):
         self._total_feed_flows = feed_flows.sum(axis=1)
         self._top_bulk_feed = feed_flows[0].sum()
         self._bulk_feed = bulk_feed = feed_flows.sum()
-        for i in self.stages: i._bulk_feed = i.partition._bulk_feed = bulk_feed
+        for i in self.stages: i._bulk_feed = bulk_feed
         if self.specifications_by_weight:
             MW = self._eq_thermo.chemicals.MW
             self._bulk_feed_wt = bulk_feed_wt = (feed_flows * MW).sum()
-            for i in self.stages: i._bulk_feed_wt = i.partition._bulk_feed_wt = bulk_feed_wt
+            for i in self.stages: i._bulk_feed_wt = bulk_feed_wt
     
     def _update_phenomena_specifications(self):
         super()._update_phenomena_specifications()
@@ -3805,7 +3681,7 @@ class MultiStageEquilibrium(Unit):
         return self._has_lle
     
     def _update_composition_parameters(self):
-        for i in self.partitions: 
+        for i in self.stages: 
             if 'K' in i.partition_data: continue
             i._run_decoupled_Kgamma()
     
@@ -3828,8 +3704,8 @@ class MultiStageEquilibrium(Unit):
         inmol = sum([i.mol for i in self.ins])
         stage_reactions = self.stage_reactions
         if stage_reactions:
-            partitions = self.partitions
-            inmol += sum([partitions[i].conversion for i in stage_reactions])
+            stages = self.stages
+            inmol += sum([stages[i].conversion for i in stage_reactions])
         try:
             factor = inmol / outmol
         except:
@@ -3843,7 +3719,7 @@ class MultiStageEquilibrium(Unit):
         IDs = self.multi_stream.chemicals.IDs
         for stage in stages:
             error = sum([i.mol.to_array() for i in stage.ins]) - sum([i.mol.to_array() for i in stage.outs])
-            conversion = stage.partition.conversion
+            conversion = stage.conversion
             if conversion is not None: error += conversion
             errors.append(error)
         return pd.DataFrame(errors, columns=IDs)
@@ -4125,12 +4001,13 @@ class MultiStageEquilibrium(Unit):
         composition_dependent = 'lle' in algorithm
         if decomp == 'bubble point':
             for i, stage in enumerate(stages):
-                partition = stage.partition
-                top, bottom = partition.outs
-                IDs = partition.IDs
+                top = stage.top_phase
+                bottom = stage.bottom_phase
+                IDs = stage.IDs
                 mol = bottom.imol[IDs]
                 F_mol = mol.sum()
-                for stream in (partition.outs + stage.outs): stream.T = partition.T
+                stage.mixed_outlet.T = stage.T
+                for stream in stage.outs: stream.T = stage.T
                 if F_mol:
                     x[i] = mol / F_mol
                 else:
@@ -4155,28 +4032,28 @@ class MultiStageEquilibrium(Unit):
             H = mixture.H
             C = mixture.Cn
             for i, stage in enumerate(stages):
-                partition = stage.partition
                 Pi = P[i]
-                t, b = partition.outs
-                IDs = partition.IDs
+                t, b = stage.top_phase, stage.bottom_phase
+                IDs = stage.IDs
                 mol_t = t.imol[IDs]
                 F_t = mol_t.sum()
                 mol_b = b.imol[IDs]
                 F_b = mol_b.sum()
                 if F_t:
-                    partition.y = mol_t / F_t
-                    partition.x = mol_b / F_b if F_b else mol_b
-                    partition.K = partition.K_model(partition.y, partition.x, partition.T, Pi)
+                    stage.y = mol_t / F_t
+                    stage.x = mol_b / F_b if F_b else mol_b
+                    stage.K = stage.K_model(stage.y, stage.x, stage.T, Pi)
                 else:
                     # No vapor leaves the stage (e.g., a full condenser), so 
                     # the liquid is at its bubble point; this gives T, K, and
                     # the composition of the vapor in equilibrium.
-                    partition._run_decoupled_KTvle(P=Pi, T_relaxation_factor=0)
-                T[i] = Ti = partition.T
-                for stream in (partition.outs + stage.outs): stream.T = Ti
-                x[i] = xi = partition.x
-                y[i] = yi = partition.y
-                K[i] = partition.K
+                    stage._run_decoupled_KTvle(P=Pi, T_relaxation_factor=0)
+                T[i] = Ti = stage.T
+                stage.mixed_outlet.T = Ti
+                for stream in stage.outs: stream.T = Ti
+                x[i] = xi = stage.x
+                y[i] = yi = stage.y
+                K[i] = stage.K
                 hV[i] = H('g', yi, Ti, Pi)
                 hL[i] = H('l', xi, Ti, Pi)
                 if not composition_dependent:
@@ -4195,7 +4072,7 @@ class MultiStageEquilibrium(Unit):
             for i, stage in enumerate(stages):
                 Ta = T[max(i - 1, 0)]
                 Tb = T[min(i + 1, last)]
-                K_model = stage.partition.K_model
+                K_model = stage.K_model
                 T1[i] = min(Ta, Tb)
                 T2[i] = max(Ta, Tb, T1[i] + 0.1)
                 # End stages already have K values at their own temperature
@@ -4321,15 +4198,14 @@ class MultiStageEquilibrium(Unit):
         liquid_split = {} # Differences between liquids relative to the overall liquid
         dz = 1e-4
         for i, stage in enumerate(stages):
-            partition = stage.partition
-            K_model = partition.K_model
+            K_model = stage.K_model
             Pi = P[i]
             xi = x_ref[i]
             reacts = fit_conversions and i in index
             if bubble_point or reacts:
                 # The liquid of the stage at the given composition
-                liquid = partition.outs[1]
-                IDs = partition.IDs
+                liquid = stage.bottom_phase
+                IDs = stage.IDs
                 mol = liquid.imol[IDs]
                 liquid.imol[IDs] = xi
             if bubble_point:
@@ -4389,8 +4265,8 @@ class MultiStageEquilibrium(Unit):
                 # the given conversions, after adding a small fraction, dz, 
                 # of each chemical to the liquid. 
                 liquid.T = Ti
-                reaction = partition.reaction
-                IDs_index = partition.chemicals.indices(IDs)
+                reaction = stage.reaction
+                IDs_index = stage.chemicals.indices(IDs)
                 rate = reaction.conversion(liquid)[IDs_index]
                 direction = conversion_directions[i]
                 for j in range(n):
@@ -4415,7 +4291,7 @@ class MultiStageEquilibrium(Unit):
             for i, stage in enumerate(stages):
                 Ta = T[max(i - 1, 0)]
                 Tb = T[min(i + 1, last)]
-                K_model = stage.partition.K_model
+                K_model = stage.K_model
                 T1[i] = min(Ta, Tb)
                 T2[i] = max(Ta, Tb, T1[i] + 0.1)
                 # End stages already have K values at their own temperature 
@@ -4428,7 +4304,7 @@ class MultiStageEquilibrium(Unit):
         elif self.outer_loop_parameters == 'model':
             # Relaxed conversions change by a fraction of the change in 
             # reaction rate, (1 - conversion_relaxation_factor)
-            conversion_slopes *= 1. - PhasePartition.conversion_relaxation_factor
+            conversion_slopes *= 1. - StageEquilibrium.conversion_relaxation_factor
         return (T, x_ref, logalpha, alpha_slope, A, B, hV, CV, hL, CL, 
                 conversions, conversion_directions, conversion_slopes)
     
@@ -4497,7 +4373,8 @@ class MultiStageEquilibrium(Unit):
         # Enthalpies of chemicals that are not in equilibrium are at the given temperatures
         ihV_ref, iCV, ihL_ref, iCL = self._invariable_enthalpy_parameters(T)
         for stage, Ti in zip(stages, T):
-            for stream in (stage.partition.outs + stage.outs): stream.T = Ti
+            stage.mixed_outlet.T = Ti
+            for stream in stage.outs: stream.T = Ti
         self.update_invariable_enthalpies()
         if reactive:
             feed_flows = self.feed_flows + self.conversion
@@ -4701,9 +4578,9 @@ class MultiStageEquilibrium(Unit):
             end += self.N_stages
             for stage, T in zip(stages, x[start:end]):
                 if stage.specified_variable == 'T': continue
-                partition = stage.partition
-                partition.T = T
-                for i in (partition.outs + stage.outs): i.T = T
+                stage.T = T
+                stage.mixed_outlet.T = T
+                for stream in stage.outs: stream.T = T
         reactive = bool(self.stage_reactions)
         if reactive:
             index = self._reactive_index
@@ -4734,7 +4611,7 @@ class MultiStageEquilibrium(Unit):
         Bs = Vs / Ls
         for i, stage in enumerate(self.stages):
             if stage.specified_variable != 'B': stage.B = Bs[i]
-            vap, liq = stage.partition.outs
+            vap, liq = stage.top_phase, stage.bottom_phase
             if stage.specified_variable != 'T': stage.T = vap.T = liq.T = Ts[i]
         if getattr(self, 'tracking', False):
             self._collect_variables('energy')
@@ -4808,7 +4685,6 @@ class MultiStageEquilibrium(Unit):
         feeds = self.ins
         feed_stages = self.feed_stages
         stages = self.stages
-        partitions = self.partitions
         N_stages = self.N_stages
         chemicals = self.chemicals
         match ms.phases:
@@ -4822,7 +4698,7 @@ class MultiStageEquilibrium(Unit):
         ms.mix_from(feeds)
         if 'lle' in eq:
             self.top_chemical = top_chemical = self.top_chemical or feeds[1].main_chemical
-            for i in partitions: i.top_chemical = top_chemical
+            for i in stages: i.top_chemical = top_chemical
         data = self.partition_data
         if data:
             top_chemicals = data.get('extract_chemicals') or data.get('vapor_chemicals', [])
@@ -4865,7 +4741,7 @@ class MultiStageEquilibrium(Unit):
             last_conversion = getattr(self, '_conversion', None)
             self._conversion = conversion = np.zeros_like(feed_flows)
             self._Hf_eq = self.chemicals.Hf[index]
-            for i, j in zip(partitions, conversion): i.conversion = j
+            for i, j in zip(stages, conversion): i.conversion = j
         self.feed_enthalpies = feed_enthalpies = np.zeros(N_stages)
         for feed, stage in zip(feeds, feed_stages):
             feed_flows[stage, :] += feed.mol[index]
@@ -4889,8 +4765,8 @@ class MultiStageEquilibrium(Unit):
             for feed, stage in zip(feeds, feed_stages):
                 d[stage] += feed.imol[top_chemicals]
             top_flow_rates = MESH.solve_right_bidiagonal_matrix(b, c, d)
-            for partition, flows in zip(partitions, top_flow_rates):
-                partition.outs[0].imol[top_chemicals] = flows
+            for stage, flows in zip(stages, top_flow_rates):
+                stage.top_phase.imol[top_chemicals] = flows
             self._iVy = top_flow_rates
             self._iV = iV = top_flow_rates.sum(axis=1)
             self._iy = iy = top_flow_rates.copy()
@@ -4907,8 +4783,8 @@ class MultiStageEquilibrium(Unit):
             for feed, stage in zip(feeds, feed_stages):
                 d[stage] += feed.imol[bottom_chemicals]
             bottom_flow_rates = MESH.solve_left_bidiagonal_matrix(a, b, d)
-            for partition, b in zip(partitions, bottom_flow_rates):
-                partition.outs[1].imol[bottom_chemicals] = b
+            for stage, b in zip(stages, bottom_flow_rates):
+                stage.bottom_phase.imol[bottom_chemicals] = b
             self._iLx = bottom_flow_rates
             self._iL = iL = bottom_flow_rates.sum(axis=1)
             self._ix = ix = bottom_flow_rates.copy()
@@ -4918,8 +4794,7 @@ class MultiStageEquilibrium(Unit):
             self._ix = self._iLx = np.zeros([N_stages, 0])
             self._iL = np.zeros(N_stages)
         if top_chemicals or bottom_chemicals:
-            for i in stages:
-                for s in i.splitters: s._run()
+            for i in stages: i._split_side_draws()
         other_chemicals = top_chemicals + bottom_chemicals
         self._noneq_index = self.thermo.chemicals.indices(other_chemicals)
         self._noneq_thermo = self.thermo.subset(other_chemicals)
@@ -4942,7 +4817,7 @@ class MultiStageEquilibrium(Unit):
             values[n] = value = getattr(stage, variable)
             if variable in 'XY':
                 purity_weights[n] = -value
-                purity_weights[n, [IDs.index(i) for i in stage.partition.purity_IDs if i in IDs]] += 1.
+                purity_weights[n, [IDs.index(i) for i in stage.purity_IDs if i in IDs]] += 1.
                 if self.specifications_by_weight: purity_weights[n] *= self._eq_thermo.chemicals.MW
         self._feed_and_invariable_enthalpies = invariable_enthalpies + feed_enthalpies
         self._specified_variables = variables
@@ -4960,9 +4835,9 @@ class MultiStageEquilibrium(Unit):
         self._best_result = empty = IterationResult(None, inf)
         self._point_shape = (N_stages, 2 * N_chemicals + 1)
         if not (use_cache
-            and all([i.IDs == IDs for i in partitions])
+            and all([i.IDs == IDs for i in stages])
             and np.isfinite(point).all()):
-            for i in partitions: i.IDs = IDs
+            for i in stages: i.IDs = IDs
             if data and 'K' in data: 
                 top, bottom = ms
                 K = data['K']
@@ -4974,7 +4849,7 @@ class MultiStageEquilibrium(Unit):
                     )
                     B = inf if phi == 1 else phi / (1 - phi)
                     T = ms.T
-                    for i, Ki in zip(partitions, K): 
+                    for i, Ki in zip(stages, K): 
                         if i.specified_variable != 'B': i.B = B
                         if i.specified_variable != 'T': i.T = T
                         i.K = Ki
@@ -4983,7 +4858,7 @@ class MultiStageEquilibrium(Unit):
                                                       top_chemicals, bottom_chemicals)
                     B = inf if phi == 1 else phi / (1 - phi)
                     T = ms.T
-                    for i in partitions: 
+                    for i in stages: 
                         if i.specified_variable != 'B': i.B = B
                         if i.specified_variable != 'T': i.T = T
                         i.K = K
@@ -5001,12 +4876,12 @@ class MultiStageEquilibrium(Unit):
                 y = y_mol / y_mol.sum()
                 f_gamma = self.thermo.Gamma([chemicals[i] for i in IDs])
                 gamma_y = f_gamma(y, T)
-                for i in partitions: 
+                for i in stages: 
                     i.B = B
                     i.T = T
                     i.K = K
                     i.gamma_y = gamma_y
-                    for j in i.outs: j.T = T
+                    i.mixed_outlet.T = T
                 top_flows = np.ones((N_stages, N_chemicals)) * y_mol
                 bottom_flows = np.ones((N_stages, N_chemicals)) * x_mol
                 self.set_all_flow_rates(top_flows, bottom_flows)
@@ -5065,7 +4940,7 @@ class MultiStageEquilibrium(Unit):
                 ms.imol['l'] += ms.imol['L']
                 ms.imol['L'] = 0
         else:
-            flash = ms.vle
+            def flash(**kwargs): ms.vle(**kwargs)
         
         if N_specs <= 1:
             P = Ps[N_stages // 2]
@@ -5080,7 +4955,7 @@ class MultiStageEquilibrium(Unit):
                     val = (1 - val) / val
                 elif var in 'XY':
                     var = 'f'
-                    val = stages[ind].partition._purity_residual
+                    val = stages[ind]._purity_residual
                 flash(**{var: val}, P=P)
                 if var == 'f':
                     # The mixture may not meet the purity on its own
@@ -5095,21 +4970,19 @@ class MultiStageEquilibrium(Unit):
             B = V_mol.sum() / L_mol.sum()
             T = ms.T
             for P, stage in zip(Ps, stages):
-                partition = stage.partition
-                partition.T = T
-                if partition.specified_variable != 'B': partition.B = B
-                for i in partition.outs: 
-                    i.T = T
-                    i.P = P
+                stage.T = T
+                if stage.specified_variable != 'B': stage.B = B
+                stage.mixed_outlet.T = T
+                stage.mixed_outlet.P = P
                 for j in stage.outs: 
                     j.T = T
                     j.P = P
-                partition.K = K
-                partition.Pphi = np.full(y.size, P)
-                partition.P = P
-                partition.y = y
-                partition.x = x
-                for s in partition.outs: s.empty()
+                stage.K = K
+                stage.Pphi = np.full(y.size, P)
+                stage.P = P
+                stage.y = y
+                stage.x = x
+                stage.mixed_outlet.empty()
             top_flows = np.ones((N_stages, N_chemicals)) * V_mol
             bottom_flows = np.ones((N_stages, N_chemicals)) * L_mol
         else:
@@ -5133,7 +5006,7 @@ class MultiStageEquilibrium(Unit):
                     val = 0.95 # Reboiler
                 elif var in 'XY':
                     var = 'f'
-                    val = stages[i].partition._purity_residual
+                    val = stages[i]._purity_residual
                 flash(P=Ps[i], **{var: val})
                 # A phase may be missing (or nearly so when the mixture 
                 # does not meet a purity on its own)
@@ -5173,23 +5046,21 @@ class MultiStageEquilibrium(Unit):
             Ks[mask] = 1e9
             Pphi = Ps[:, np.newaxis] * np.ones(ys.shape)
             for i, stage in enumerate(stages): 
-                partition = stage.partition
-                partition.T = T = Ts[i]
-                partition.P = P = Ps[i]
-                for j in partition.outs: 
-                    j.T = T
-                    j.P = P
+                stage.T = T = Ts[i]
+                stage.P = P = Ps[i]
+                stage.mixed_outlet.T = T
+                stage.mixed_outlet.P = P
                 for j in stage.outs: 
                     j.T = T
                     j.P = P
-                partition.B = Bs[i]
-                partition.x = xs[i]
-                partition.y = ys[i]
-                partition.K = Ks[i]
-                partition.Pphi = Pphi[i]
+                stage.B = Bs[i]
+                stage.x = xs[i]
+                stage.y = ys[i]
+                stage.K = Ks[i]
+                stage.Pphi = Pphi[i]
                 # Flows from a previous run may include chemicals 
                 # that are no longer fed
-                for s in partition.outs: s.empty()
+                stage.mixed_outlet.empty()
             Vs, Ls = MESH.bulk_vapor_and_liquid_flow_rates_by_phase_ratios(
                 Bs, self._neg_asplit, self._neg_bsplit, 
                 self._top_split, self._bottom_split, 
@@ -5211,7 +5082,6 @@ class MultiStageEquilibrium(Unit):
         feeds = self.ins
         feed_stages = self.feed_stages
         stages = self.stages
-        partitions = self.partitions
         N_stages = self.N_stages
         IDs = self._IDs
         N_chemicals = self._N_chemicals
@@ -5227,8 +5097,8 @@ class MultiStageEquilibrium(Unit):
         reactions = self.stage_reactions
         mol = feed_flows.sum(axis=0)
         # Without the last solution, the liquid holdup is that of a new column
-        for partition in partitions:
-            for s in partition.outs: s.empty()
+        for stage in stages:
+            stage.mixed_outlet.empty()
         self.update_liquid_holdup() # Reaction rates may depend on it
         reactive_stages = self._reactive_index
         fed_stages = [i % N_stages for i in feed_stages]
@@ -5243,7 +5113,7 @@ class MultiStageEquilibrium(Unit):
         # Reaction rates may depend on the stage, so they are 
         # evaluated on a liquid that leaves it.
         liquid = tmo.Stream(None, thermo=self.thermo, T=ms.T, P=Ps[peak])
-        liquid._source = partitions[peak]
+        liquid._source = stages[peak]
         liquid.imol[IDs] = mol
         equilibrium_conversion = reactions[peak].equilibrium_conversion(liquid)[index]
         # Extents of the other reactive stages decrease away 
@@ -5300,7 +5170,7 @@ class MultiStageEquilibrium(Unit):
         for i in spec_index:
             i %= N_stages
             if variable[i] not in 'XY': continue
-            flash(P=Ps[i], f=stages[i].partition._purity_residual)
+            flash(P=Ps[i], f=stages[i]._purity_residual)
             Ts[i] = ms.T
             T_known[i] = True
         if not T_known[0]: Ts[0] = bubble_point.T
@@ -5419,23 +5289,21 @@ class MultiStageEquilibrium(Unit):
         Ks[mask] = 1e9
         Pphi = Ps[:, np.newaxis] * np.ones(ys.shape)
         for i, stage in enumerate(stages): 
-            partition = stage.partition
-            partition.T = T = Ts[i]
-            partition.P = P = Ps[i]
-            for j in partition.outs: 
-                j.T = T
-                j.P = P
+            stage.T = T = Ts[i]
+            stage.P = P = Ps[i]
+            stage.mixed_outlet.T = T
+            stage.mixed_outlet.P = P
             for j in stage.outs: 
                 j.T = T
                 j.P = P
-            partition.B = Bs[i]
-            partition.x = xs[i]
-            partition.y = ys[i]
-            partition.K = Ks[i]
-            partition.Pphi = Pphi[i]
+            stage.B = Bs[i]
+            stage.x = xs[i]
+            stage.y = ys[i]
+            stage.K = Ks[i]
+            stage.Pphi = Pphi[i]
             # Flows from a previous run may include chemicals 
             # that are no longer fed
-            for s in partition.outs: s.empty()
+            stage.mixed_outlet.empty()
         top_flows = ys * Vs[:, None]
         bottom_flows = xs * Ls[:, None]
         return top_flows, bottom_flows
@@ -5443,8 +5311,8 @@ class MultiStageEquilibrium(Unit):
     # %% Energy balance convergence
     
     def get_energy_balance_temperature_departures(self):
-        partitions = self.partitions
-        T_specified = [i.specified_variable == 'T' for i in partitions]
+        stages = self.stages
+        T_specified = [i.specified_variable == 'T' for i in stages]
         N_stages = self.N_stages
         if any(T_specified):
             Cl = np.zeros(N_stages)
@@ -5456,8 +5324,8 @@ class MultiStageEquilibrium(Unit):
                 feed_enthalpies = self.feed_enthalpies - (self.conversion * self._Hf_eq).sum(axis=1)
             else:
                 feed_enthalpies = self.feed_enthalpies.copy()
-            for i, j in enumerate(partitions):
-                top, bottom = j.outs
+            for i, j in enumerate(stages):
+                top, bottom = j.top_phase, j.bottom_phase
                 Hl[i] = bottom.H
                 Hv[i] = top.H
                 Cl[i] = bottom.C
@@ -5468,7 +5336,7 @@ class MultiStageEquilibrium(Unit):
                 if i != 0:
                     feed_enthalpies[i-1] += top.H * (1 - self._top_split[i])
             start = 0
-            for i, p in enumerate(partitions):
+            for i, p in enumerate(stages):
                 if T_specified[i]:
                     end = i
                     if start == end: 
@@ -5492,8 +5360,8 @@ class MultiStageEquilibrium(Unit):
                 feed_enthalpies = self.feed_enthalpies - (self.conversion * self._Hf_eq).sum(axis=1)
             else:
                 feed_enthalpies = self.feed_enthalpies
-            for i, j in enumerate(partitions):
-                top, bottom = j.outs
+            for i, j in enumerate(stages):
+                top, bottom = j.top_phase, j.bottom_phase
                 Hl[i] = bottom.H
                 Hv[i] = top.H
                 Cl[i] = bottom.C
@@ -5511,12 +5379,12 @@ class MultiStageEquilibrium(Unit):
     
     def update_energy_balance_temperatures(self):
         dTs = self.get_energy_balance_temperature_departures()
-        partitions = self.partitions
-        for p, dT in zip(partitions, dTs):
+        stages = self.stages
+        for p, dT in zip(stages, dTs):
             if p.specified_variable != 'T': 
                 dT = (1 - p.T_relaxation_factor) * dT
                 p.T += dT
-                for i in p.outs: i.T += dT
+                p.mixed_outlet.T += dT
         if getattr(self, 'tracking', False):
             self._collect_variables('energy')
         return dTs
@@ -5534,7 +5402,7 @@ class MultiStageEquilibrium(Unit):
             if stage.specified_variable == 'W' and stage.W == 0:
                 stage.B = 0
             elif stage.specified_variable != 'B': 
-                stage.partition._update_B(B)
+                stage._update_B(B)
         if getattr(self, 'tracking', False):
             self._collect_variables('energy')
     
@@ -5545,8 +5413,7 @@ class MultiStageEquilibrium(Unit):
         P = self.P
         for n, stage in enumerate(self.stages):
             Pi = P[n]
-            partition = stage.partition
-            vap, liq = partition.outs
+            vap, liq = stage.top_phase, stage.bottom_phase
             H_in = sum([
                 Hother(i.phase, i.mol[other_index], i.T, Pi)
                 + Hother(i.phase, i.mol[other_index], i.T, Pi)
@@ -5555,7 +5422,7 @@ class MultiStageEquilibrium(Unit):
             H_out = sum([
                 Hother(i.phase, i.mol[other_index], i.T, Pi)
                 + Hother(i.phase, i.mol[other_index], i.T, Pi)
-                for i in partition.outs
+                for i in (vap, liq)
             ])
             invariable_enthalpies[n] += H_out - H_in
         if bool(self.stage_reactions):
@@ -5649,8 +5516,7 @@ class MultiStageEquilibrium(Unit):
                 feed_flows = self.feed_flows
         for i in range_stages:
             stage = stages[i]
-            partition = stage.partition
-            s_top, s_bot = partition.outs
+            s_top, s_bot = stage.top_phase, stage.bottom_phase
             t = top_flows[i]
             mask = t < 0
             bulk_t = t.sum()
@@ -5668,7 +5534,7 @@ class MultiStageEquilibrium(Unit):
                 b[mask] = 0
                 bsum = b.sum()
                 if bsum != 0: b *= bulk_b / bsum
-            for i in stage.splitters: i._run()
+            stage._split_side_draws()
             if stage.specified_variable == 'B':
                 if stage.B == 0:
                     t[:] = 0
@@ -5769,18 +5635,17 @@ class MultiStageEquilibrium(Unit):
         stages = self.stages
         P = self.P
         for n, stage in enumerate(stages):
-            partition = stage.partition
-            partition._run_decoupled_KTvle(P=P[n])
-            T = partition.T
-            for i in (partition.outs + stage.outs): i.T = T
+            stage._run_decoupled_KTvle(P=P[n])
+            stage.mixed_outlet.T = stage.T
+            for stream in stage.outs: stream.T = stage.T
         if getattr(self, 'tracking', False):
             self._collect_variables('vle_phenomena')
     
     def update_reaction_flows(self, relaxation_factor=None):
         self.update_liquid_holdup() # Finds liquid volume at each stage
-        partitions = self.partitions
+        stages = self.stages
         for n in self.stage_reactions:
-            partitions[n]._run_decoupled_reaction(relaxation_factor=relaxation_factor)
+            stages[n]._run_decoupled_reaction(relaxation_factor=relaxation_factor)
         if getattr(self, 'tracking', False):
             self._collect_variables('reaction_phenomena')
     
@@ -5788,14 +5653,14 @@ class MultiStageEquilibrium(Unit):
         stages = self.stages
         if 'K' in self.partition_data:
             for i in self.stages:
-                i.K = i.partition.partition_data['K']
+                i.K = i.partition_data['K']
             self.update_mass_balance()
         else:
             stages = self._S_stages
             def psuedo_equilibrium(flow_rates):
                 self.set_flow_rates(flow_rates, update_B=False)
                 for n, i in enumerate(stages): 
-                    i.partition._run_decoupled_Kgamma()
+                    i._run_decoupled_Kgamma()
                     i._update_separation_factors()
                 return self.run_mass_balance()
             
@@ -5807,10 +5672,8 @@ class MultiStageEquilibrium(Unit):
                 checkconvergence=False,
             )
         for i in stages: 
-            mixer = i.mixer
-            partition = i.partition
-            mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
-            partition._run_decoupled_B()
+            i.mixed_feed.mix_from(i.ins, energy_balance=False)
+            i._run_decoupled_B()
             i._update_separation_factors()
         separation_factors = np.array([i.S for i in stages])
         self.update_flow_rates(separation_factors, update_B=False)
@@ -5821,9 +5684,8 @@ class MultiStageEquilibrium(Unit):
         P = self.P
         if 'K' not in self.partition_data:
             for n, i in enumerate(self.stages):
-                mixer = i.mixer
-                mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
-                i.partition._run_decoupled_KPphi(P=P[n])
+                i.mixed_feed.mix_from(i.ins, energy_balance=False)
+                i._run_decoupled_KPphi(P=P[n])
                 i._update_separation_factors()
         if getattr(self, 'tracking', False):
             raise NotImplementedError('tracking sum rates decomposition not implemented')
@@ -5832,7 +5694,7 @@ class MultiStageEquilibrium(Unit):
 
     def stream_table(self):
         data = []
-        IDs = self.stages[0].partition.IDs
+        IDs = self.stages[0].IDs
         for i in self.stages:
             top, bottom = i.outs
             data.append([i.T, i.P, *top.imol[IDs], *bottom.imol[IDs]])

@@ -125,7 +125,7 @@ class Configuration:
         self.composition_sensitive_stages =  [i for i in stages if getattr(i, 'composition_sensitive', False) or isinstance(i, Stream)]
         self.material_relaxation_factor = material_relaxation_factor
         self.energy_relaxation_factor = energy_relaxation_factor
-        reactions = [j for i in stages if (j:=getattr(getattr(i, 'partition', i), 'reaction', None))]
+        reactions = [j for i in stages if (j:=getattr(i, 'reaction', None))]
         self.reactive_chemicals = np.any([
             (np.atleast_2d(np.array(i.stoichiometry, float)) != 0).any(axis=0)
             for i in reactions
@@ -143,7 +143,7 @@ class Configuration:
         index = self.tear_index
         for i, stage in enumerate(self.stages): 
             stage._set_phenomena_tear_parameters(parameters[index[i]:index[i + 1]])
-        for stage in self.stages: stage._update_auxiliaries()
+        for stage in self.stages: stage._update_internal_streams()
     
     def get_phenomena_variables(self, phenomena):
         """Return an array with the variables solved by the equations of a phenomena."""
@@ -160,7 +160,7 @@ class Configuration:
                 size = np.size(stage._get_phenomena_variable(i))
                 stage._set_phenomena_variable(i, values[index:(index:=index + size)])
         for stage in self.stages: stage._update_dependent_variables()
-        for stage in self.stages: stage._update_auxiliaries()
+        for stage in self.stages: stage._update_internal_streams()
     
     def get_phenomena_variable_scales(self, phenomena):
         """
@@ -220,12 +220,12 @@ class Configuration:
         initial_state = state = self.get_state()
         
         # Relaxation is a feature of the algorithm, not of the phenomena
-        partition = bst.PhasePartition
-        relaxation_factors = {i: j for i, j in vars(partition).items() if i.endswith('_relaxation_factor')}
+        Stage = bst.StageEquilibrium
+        relaxation_factors = {i: j for i, j in vars(Stage).items() if i.endswith('_relaxation_factor')}
         material_relaxation_factor = self.material_relaxation_factor
         energy_relaxation_factor = self.energy_relaxation_factor
         self.material_relaxation_factor = self.energy_relaxation_factor = None
-        for i in relaxation_factors: setattr(partition, i, 0)
+        for i in relaxation_factors: setattr(Stage, i, 0)
         try:
             if update_nonlinearities:
                 self.solve_nonlinearities()
@@ -256,7 +256,7 @@ class Configuration:
                     f, np.ones(values.size), step=-1e-6, ord=np.inf
                 )
         finally:
-            for i, j in relaxation_factors.items(): setattr(partition, i, j)
+            for i, j in relaxation_factors.items(): setattr(Stage, i, j)
             self.material_relaxation_factor = material_relaxation_factor
             self.energy_relaxation_factor = energy_relaxation_factor
             self.set_state(initial_state)
@@ -422,7 +422,7 @@ class Configuration:
                 values = relaxation_factors * old_values + (1 - relaxation_factors) * values
             values[values < 0] = 0
             for mol, value in zip(containers, values): mol[:] = value
-        for stage in stages: stage._update_auxiliaries()
+        for stage in stages: stage._update_internal_streams()
         if full_output:
             return containers, values
         else:
@@ -3425,9 +3425,9 @@ class System:
         
         if 'lb' in kwargs: kwargs['lb'] = -np.inf # Not all tear parameters are positive
         reactive_stages = [
-            j for i in self.stages
-            if isinstance(j:=getattr(i, 'partition', i), (bst.PhasePartition, bst.ReactivePhaseStage))
-            and j.reaction
+            i for i in self.stages
+            if isinstance(i, (bst.StageEquilibrium, bst.ReactivePhaseStage))
+            and i.reaction
         ]
         if not (self.homotopy_continuation and reactive_stages):
             solver(iterate, conf.get_phenomena_tear_parameters(), **kwargs)

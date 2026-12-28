@@ -808,7 +808,7 @@ def test_quench_system():
 def test_rectification_by_weight_system():
     sm, po = benchmark('rectification by weight', create_rectification_by_weight_system)
     MW = po.units[0].chemicals.MW
-    top, bottom = po.flowsheet.unit.rectifier.stages[-1].partition.outs
+    top, bottom = po.flowsheet.unit.rectifier.stages[-1].mixed_outlet
     assert_allclose((top.mol * MW).sum() / (bottom.mol * MW).sum(), 0.4036, rtol=1e-4)
 
 def test_stripper_system():

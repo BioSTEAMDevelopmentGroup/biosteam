@@ -1138,7 +1138,7 @@ class Distillation(Unit, isabstract=True):
     #         # ms.lle._phi = self.B / (1 + self.B)
     #         # try:
     #         #     breakpoint()
-    #         #     lle_chemicals, K, _, phi = ms.lle(T=self.T, update=False, top_chemical=self.partition.top_chemical, use_cache=False)
+    #         #     lle_chemicals, K, _, phi = ms.lle(T=self.T, update=False, top_chemical=self.top_chemical, use_cache=False)
     #         # except Exception as e:
     #         #     breakpoint()
     #         # if phi == 1: phi = 1 - 1e-16
@@ -2487,10 +2487,10 @@ class AdiabaticMultiStageVLEColumn(MultiStageEquilibrium):
        
     def _get_relative_volatilities(self):
         stages = self.stages
-        IDs = stages[0].partition.IDs
+        IDs = stages[0].IDs
         solute = self.solute
         index = IDs.index(solute)
-        K = gmean([i.partition.K[index] for i in stages])
+        K = gmean([i.K[index] for i in stages])
         if self.liquid.imol[solute] > self.vapor.imol[solute]:
             self.line = "Absorber"
             alpha = 1 / K
@@ -2943,16 +2943,16 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             # Calculate Murphree Efficiency
             eff = 1
             stages = self.stages
-            IDs = stages[0].partition.IDs
+            IDs = stages[0].IDs
             LK, HK = self.LHK
             LI = IDs.index(LK)
             HI = IDs.index(HK)
             N_stages = 0
             for i in stages:
                 try:
-                    vapor, liquid = i.partition.outs
+                    vapor, liquid = i.top_phase, i.bottom_phase
                     mu = liquid.get_property('mu', 'mPa*s')
-                    alpha = i.partition.K[LI] / i.partition.K[HI]
+                    alpha = i.K[LI] / i.K[HI]
                     L_Rmol = liquid.F_mol
                     V_Rmol = vapor.F_mol
                     eff *= design.compute_murphree_stage_efficiency(
@@ -2960,7 +2960,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                     )
                     N_stages += 1
                 except:
-                    N_stages += i.partition.B in (0, inf)
+                    N_stages += i.B in (0, inf)
             eff = eff ** (1 / N_stages)
             return N_stages, np.ceil(N_stages / eff)
         else:
@@ -2972,14 +2972,13 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         area = diameter * diameter * pi / 4
         b = 2/3
         stages = self.stages
-        partitions = self.partitions
         for i in self.stage_reactions:
-            partition = partitions[i]
-            vapor, liquid = partition.outs
-            # The holdup is stored on the partition (the source of the liquid) 
+            stage = stages[i]
+            vapor, liquid = stage.top_phase, stage.bottom_phase
+            # The holdup is stored on the stage (the source of the liquid) 
             # so that reaction rates can find it from the liquid stream.
             if liquid.isempty():
-                partition.liquid_holdup_volume = 0
+                stage.liquid_holdup_volume = 0
                 continue
             elif vapor.isempty():
                 Ks = 0
@@ -3001,7 +3000,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             # Equivalent height of clear liquid holdup [in]; the froth density
             # is distributed so that it cannot divide by zero near flooding
             hL = Phi_e * hw + CL * (qL / Lw) ** b * Phi_e ** (1 - b)
-            partition.liquid_holdup_volume = hL * area * 0.00236155 # m3 
+            stage.liquid_holdup_volume = hL * area * 0.00236155 # m3 
        
     def estimate_diameter(self): # ft
         diameters = []
@@ -3010,7 +3009,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         F_F = self.foaming_factor
         f = self._velocity_fraction
         for i in self.stages:
-            vapor, liquid = i.partition.outs
+            vapor, liquid = i.top_phase, i.bottom_phase
             if liquid.isempty() or vapor.isempty(): continue
             if vapor.phase != 'g': continue # Total condenser; not a tray
             rho_L = liquid.rho
@@ -3023,7 +3022,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             C_sbf = design.compute_max_capacity_parameter(TS, F_LV)
             U_f = design.compute_max_vapor_velocity(C_sbf, sigma, rho_L, rho_V, F_F, A_ha)
             A_dn = self._downcomer_area_fraction
-            if A_dn is None: i.partition.downcomer_area_fraction = A_dn = design.compute_downcomer_area_fraction(F_LV)
+            if A_dn is None: i.downcomer_area_fraction = A_dn = design.compute_downcomer_area_fraction(F_LV)
             diameters.append(
                 design.compute_tower_diameter(V_vol, U_f, f, A_dn)
             )
@@ -3074,10 +3073,11 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
         if reflux_drum:
             reflux_drum.simulate()
         elif top_split:
-            splitter = self.stages[0].splitters[-1]
-            top_split.ins[0].copy_like(splitter.ins[0])
-            for i, j in zip(top_split.ins + top_split.outs, splitter.ins + splitter.outs):
-                i.copy_like(j)
+            # The phase with the last side draw of the top stage, the side draw, and the rest
+            outs = top.outs
+            if top.bottom_split: streams = [top.bottom_phase, outs[-1], outs[1]]
+            else: streams = [top.top_phase, outs[2], outs[0]]
+            for i, j in zip(top_split.ins + top_split.outs, streams): i.copy_like(j)
 
     def _cost(self):
         Design = self.design_results
