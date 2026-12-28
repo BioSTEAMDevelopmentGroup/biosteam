@@ -1458,7 +1458,7 @@ class StageEquilibrium(Unit):
         ):
         self._N_outs = 2 + int(top_split) + int(bottom_split)
         self.phases = phases
-        self._vlle = vlle
+        self.vlle = vlle
         Unit.__init__(self, ID, ins, outs, thermo)
         mixer = self.auxiliary(
             'mixer', bst.Mixer, ins=self.ins, 
@@ -1877,7 +1877,7 @@ class StageEquilibrium(Unit):
         if bulk_top and bulk_bottom:
             y = mol_top / bulk_top
             x = mol_bottom / bulk_bottom
-            if self._vlle:
+            if self.vlle:
                 K = self.partition._K_vlle(y, x, T, self.P)
             else:
                 K = self.K_model(y, x, T, self.P)
@@ -2287,7 +2287,7 @@ class StageEquilibrium(Unit):
         # the flow rates of the phases, reaction rates that depend on the 
         # liquid holdup, other units, and chemicals not in equilibrium
         if (self.specified_variable in ('F', 'X', 'Y', 'T')
-            or partition.uses_liquid_holdup
+            or hasattr(partition, 'liquid_holdup_volume')
             or top.sink and top.sink.owner is not self.owner
             or any([i.ID not in partition.IDs for i in top.available_chemicals])):
             streams.append(top)
@@ -2573,9 +2573,8 @@ class PhasePartition(Unit):
     B_relaxation_factor = 0
     K_relaxation_factor = 0
     T_relaxation_factor = 0
-    F_relaxation_factor = 0
     gamma_y_relaxation_factor = 0
-    fgas_relaxation_factor = 0
+    Pphi_relaxation_factor = 0
     
     def _init(self, phases, partition_data, top_chemical=None, reaction=None, vlle=False, wt=None):
         self.partition_data = partition_data
@@ -2583,7 +2582,7 @@ class PhasePartition(Unit):
         self.top_chemical = top_chemical
         self.reaction = reaction
         self.gamma_y = None
-        self.fgas = None
+        self.Pphi = None
         self.IDs = None
         self.K = None
         self.B = None
@@ -2592,11 +2591,12 @@ class PhasePartition(Unit):
         self.Q = None
         self.X = None
         self.Y = None
-        self.purity_IDs = None
         self.wt = None
+        self.purity_IDs = None
         self.specified_variable = None
         self.conversion = None if reaction is None else SparseVector.from_size(self.chemicals.size)
-        self._vlle = vlle
+        self.vlle = vlle
+        self._equilibrium_point = None
         self.use_cache = True
         if phases == ('L', 'g', 'l'):
             top, bottom = self.outs
@@ -2616,17 +2616,6 @@ class PhasePartition(Unit):
             self._K_model = tmo.equilibrium.PartitionCoefficients(''.join(self.phases), self.chemicals[IDs], self.thermo)
             self._K_model_IDs = IDs
         return self._K_model
-        
-    _equilibrium_point = None
-    uses_liquid_holdup = False # Whether the reaction rate depends on the liquid holdup
-    
-    @property
-    def liquid_holdup_volume(self):
-        self.uses_liquid_holdup = True
-        return self._liquid_holdup_volume
-    @liquid_holdup_volume.setter
-    def liquid_holdup_volume(self, volume):
-        self._liquid_holdup_volume = volume
     
     def _K_vlle(self, y, x, T, P):
         # K with respect to the overall composition of both liquids, x
@@ -2712,7 +2701,7 @@ class PhasePartition(Unit):
                 [i.ID for i in vle_chemicals],
                 index)
     
-    def _update_fgas(self, P=None):
+    def _update_Pphi(self, P=None):
         F_gas, F_liq, IDs, index = self._get_fugacity_models()
         top, bottom = self.outs
         T = self.T
@@ -2723,9 +2712,9 @@ class PhasePartition(Unit):
         else:
             y = np.ones(y.size) / y.size
         if P is None: P = self.P
-        self.fgas = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
+        self.Pphi = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
     
-    def _run_decoupled_Kfgas(self, P=None):
+    def _run_decoupled_KPphi(self, P=None):
         top, bottom = self.outs
         F_gas, F_liq, IDs, index = self._get_fugacity_models()
         if P is None: P = self.P
@@ -2737,8 +2726,8 @@ class PhasePartition(Unit):
         else:
             x = np.ones(x.size) / x.size
         try:
-            fgas = self.fgas
-            init = fgas is None or fgas.size != len(index)
+            Pphi = self.Pphi
+            init = Pphi is None or Pphi.size != len(index)
         except:
             init = True
         if init:
@@ -2748,22 +2737,22 @@ class PhasePartition(Unit):
                 y /= y_sum
             else:
                 y = np.ones(y.size) / y.size
-            fgas = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
+            Pphi = F_gas.unweighted(y, T, P) * np.ones(y.size) # An ideal gas gives a single value
         fliq = F_liq.unweighted(x, T, P)
-        K = fliq / fgas 
+        K = fliq / Pphi 
         y = K * x
         y /= y.sum()
-        fgas = F_gas.unweighted(y, T, P) * np.ones(y.size)
-        K = fliq / fgas
+        Pphi = F_gas.unweighted(y, T, P) * np.ones(y.size)
+        K = fliq / Pphi
         good = (x != 0) | (y != 0)
         if not good.all():
             index, = np.where(good)
             IDs = [IDs[i] for i in index]
-            fgas = fgas[index]
+            Pphi = Pphi[index]
             K = K[index]
             x = x[index]
             y = y[index]
-        self._set_arrays(IDs, fgas=fgas, K=K, x=x, y=y)
+        self._set_arrays(IDs, Pphi=Pphi, K=K, x=x, y=y)
     
     def _run_decoupled_Kgamma(self, P=None): # Psuedo-equilibrium
         top, bottom = self.outs
@@ -2833,7 +2822,6 @@ class PhasePartition(Unit):
                 # trivial solution (K = 1) and the phase ratio is never 
                 # updated again. Solve the equilibrium to recover both.
                 self._run_lle(update=False)
-        # TODO: set S using relaxation factor and use different separation factors for lle and vle
     
     def _run_decoupled_KTvle(self, P=None, 
                              T_relaxation_factor=None,
@@ -2856,9 +2844,9 @@ class PhasePartition(Unit):
                     bottom_flows *= MW
             if bottom.isempty():
                 if top.isempty(): return
-                p = top.dew_point_at_P(P, lle=self._vlle)
+                p = top.dew_point_at_P(P, lle=self.vlle)
             else:
-                p = bottom.bubble_point_at_P(P, lle=self._vlle)
+                p = bottom.bubble_point_at_P(P, lle=self.vlle)
             # TODO: Note that solution decomposition method is bubble point
             x = p.x
             x[x == 0] = 1.
@@ -3044,7 +3032,7 @@ class PhasePartition(Unit):
         error = super()._simulation_error()
         self.T, self.B, self.K, self.conversion, self.S, self.gamma_y = cache
         if um is not None: self._unlinked_multistream = um
-        if m is not None: self._linked_multistream = um
+        if m is not None: self._linked_multistream = m
         return error
     
     def _run(self):
@@ -5052,14 +5040,6 @@ class MultiStageEquilibrium(Unit):
         self._iteration_record = record = deque(record)
         return x
     
-    def _flash(self, ms, **kwargs):
-        if self._vlle: # Detailed vlle not yet implemented
-            ms.vlle(**kwargs)
-            ms.imol['l'] += ms.imol['L']
-            ms.imol['L'] = 0
-        else:
-            ms.vle(**kwargs)
-    
     def _vle_hot_start(self):
         """
         Set the first guess of vapor-liquid equilibrium stages without 
@@ -5075,15 +5055,22 @@ class MultiStageEquilibrium(Unit):
         N_chemicals = self._N_chemicals
         variables = self._specified_variables
         values = self._specified_values
-        flash = self._flash
         stage_specs = self.stage_specifications
         N_specs = len(stage_specs)
         spec_index = list(stage_specs)
         Ps = self.P
+        if self._vlle:
+            def flash(**kwargs):
+                ms.vlle(**kwargs)
+                ms.imol['l'] += ms.imol['L']
+                ms.imol['L'] = 0
+        else:
+            flash = ms.vle
+        
         if N_specs <= 1:
             P = Ps[N_stages // 2]
             if N_specs == 0:
-                flash(ms, H=ms.H, P=P)
+                flash(H=ms.H, P=P)
             else:
                 ind, = spec_index
                 var = variables[ind]
@@ -5094,12 +5081,12 @@ class MultiStageEquilibrium(Unit):
                 elif var in 'XY':
                     var = 'f'
                     val = stages[ind].partition._purity_residual
-                flash(ms, **{var: val}, P=P)
+                flash(**{var: val}, P=P)
                 if var == 'f':
                     # The mixture may not meet the purity on its own
                     V = ms.imol['g'].sum() / ms.F_mol
-                    if V < 0.05: flash(ms, P=P, V=0.05)
-                    elif V > 0.95: flash(ms, P=P, V=0.95)
+                    if V < 0.05: flash(P=P, V=0.05)
+                    elif V > 0.95: flash(P=P, V=0.95)
             L_mol = ms.imol['l', IDs]
             x = L_mol / L_mol.sum()
             V_mol = ms.imol['g', IDs]
@@ -5118,7 +5105,7 @@ class MultiStageEquilibrium(Unit):
                     j.T = T
                     j.P = P
                 partition.K = K
-                partition.fgas = np.full(y.size, P)
+                partition.Pphi = np.full(y.size, P)
                 partition.P = P
                 partition.y = y
                 partition.x = x
@@ -5147,14 +5134,14 @@ class MultiStageEquilibrium(Unit):
                 elif var in 'XY':
                     var = 'f'
                     val = stages[i].partition._purity_residual
-                flash(ms, P=Ps[i], **{var: val})
+                flash(P=Ps[i], **{var: val})
                 # A phase may be missing (or nearly so when the mixture 
                 # does not meet a purity on its own)
                 V = ms.imol['g'].sum() / ms.F_mol
                 if V == 0 or (var == 'f' and V < 0.05):
-                    flash(ms, P=Ps[i], V=0.05)
+                    flash(P=Ps[i], V=0.05)
                 elif V == 1 or (var == 'f' and V > 0.95):
-                    flash(ms, P=Ps[i], V=0.95)
+                    flash(P=Ps[i], V=0.95)
                 T = ms.T
                 Fxs.append(ms['l'].imol[IDs])
                 Fys.append(ms['g'].imol[IDs])
@@ -5184,7 +5171,7 @@ class MultiStageEquilibrium(Unit):
             xs_div[mask] = 1e-32
             Ks = ys / xs_div
             Ks[mask] = 1e9
-            fgas = Ps[:, np.newaxis] * np.ones(ys.shape)
+            Pphi = Ps[:, np.newaxis] * np.ones(ys.shape)
             for i, stage in enumerate(stages): 
                 partition = stage.partition
                 partition.T = T = Ts[i]
@@ -5199,7 +5186,7 @@ class MultiStageEquilibrium(Unit):
                 partition.x = xs[i]
                 partition.y = ys[i]
                 partition.K = Ks[i]
-                partition.fgas = fgas[i]
+                partition.Pphi = Pphi[i]
                 # Flows from a previous run may include chemicals 
                 # that are no longer fed
                 for s in partition.outs: s.empty()
@@ -5233,7 +5220,6 @@ class MultiStageEquilibrium(Unit):
         bulk_feed = self._bulk_feed
         variables = self._specified_variables
         values = self._specified_values
-        flash = self._flash
         spec_index = list(self.stage_specifications)
         Ps = self.P
         # Initial values follow Wang et al. (2020). All feeds are
@@ -5290,8 +5276,18 @@ class MultiStageEquilibrium(Unit):
         for phase in ms.phases: ms.imol[phase, IDs] = 0
         ms.imol['l', IDs] = mol
         mixture = ms['l'].copy()
-        bubble_point = mixture.bubble_point_at_P(Ps[0], IDs)
-        dew_point = mixture.dew_point_at_P(Ps[-1], IDs)
+        if self._vlle:
+            def flash(**kwargs):
+                ms.vlle(**kwargs)
+                ms.imol['l'] += ms.imol['L']
+                ms.imol['L'] = 0
+            
+            bubble_point = mixture.bubble_point_at_P(Ps[0], IDs, lle=self._vlle)
+            dew_point = mixture.dew_point_at_P(Ps[-1], IDs, lle=self._vlle)
+        else:
+            flash = ms.vle
+            bubble_point = mixture.bubble_point_at_P(Ps[0], IDs)
+            dew_point = mixture.dew_point_at_P(Ps[-1], IDs)
 
         # Temperatures are linear from the bubble point at the 
         # top to the dew point at the bottom (and through any
@@ -5304,7 +5300,7 @@ class MultiStageEquilibrium(Unit):
         for i in spec_index:
             i %= N_stages
             if variable[i] not in 'XY': continue
-            flash(ms, P=Ps[i], f=stages[i].partition._purity_residual)
+            flash(P=Ps[i], f=stages[i].partition._purity_residual)
             Ts[i] = ms.T
             T_known[i] = True
         if not T_known[0]: Ts[0] = bubble_point.T
@@ -5318,7 +5314,7 @@ class MultiStageEquilibrium(Unit):
         ys = xs.copy()
         liquid_fraction = np.zeros(N_stages)
         for i in range(N_stages):
-            flash(ms, T=Ts[i], P=Ps[i])
+            flash(T=Ts[i], P=Ps[i])
             Fx = ms.imol['l', IDs]
             Fy = ms.imol['g', IDs]
             Fl = Fx.sum()
@@ -5421,7 +5417,7 @@ class MultiStageEquilibrium(Unit):
         xs_div[mask] = 1e-32
         Ks = ys / xs_div
         Ks[mask] = 1e9
-        fgas = Ps[:, np.newaxis] * np.ones(ys.shape)
+        Pphi = Ps[:, np.newaxis] * np.ones(ys.shape)
         for i, stage in enumerate(stages): 
             partition = stage.partition
             partition.T = T = Ts[i]
@@ -5436,7 +5432,7 @@ class MultiStageEquilibrium(Unit):
             partition.x = xs[i]
             partition.y = ys[i]
             partition.K = Ks[i]
-            partition.fgas = fgas[i]
+            partition.Pphi = Pphi[i]
             # Flows from a previous run may include chemicals 
             # that are no longer fed
             for s in partition.outs: s.empty()
@@ -5734,8 +5730,6 @@ class MultiStageEquilibrium(Unit):
             bottom_flows, feed_flows, self._asplit, self._bsplit, 
             self.N_stages
         )
-        f = PhasePartition.F_relaxation_factor
-        if f != 0: raise NotImplementedError('F relaxation factor')
         self.set_all_flow_rates(top_flows, bottom_flows, feed_flows, reactive, update_B=update_B)
     
     def run_mass_balance(self):
@@ -5829,7 +5823,7 @@ class MultiStageEquilibrium(Unit):
             for n, i in enumerate(self.stages):
                 mixer = i.mixer
                 mixer.outs[0].mix_from(mixer.ins, energy_balance=False)
-                i.partition._run_decoupled_Kfgas(P=P[n])
+                i.partition._run_decoupled_KPphi(P=P[n])
                 i._update_separation_factors()
         if getattr(self, 'tracking', False):
             raise NotImplementedError('tracking sum rates decomposition not implemented')
