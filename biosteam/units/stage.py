@@ -2311,16 +2311,16 @@ class StageEquilibrium(Unit):
         N_chemicals = len(IDs)
         if x is None:
             x = np.zeros(N_chemicals * 2 + 1)
-        top = self.top_phase
-        x[:N_chemicals] = top.imol[IDs]
+        x[:N_chemicals] = self.top_phase.imol[IDs]
         x[N_chemicals] = self.T
-        x[-N_chemicals:] = bottom.imol[IDs]
+        x[-N_chemicals:] = self.bottom_phase.imol[IDs]
         return x
     
     def _set_point(self, x):
         index = self._eq_index
         N_chemicals = self._N_chemicals
         top = self.top_phase
+        bottom = self.bottom_phase
         top.mol[index] = mol_top = x[:N_chemicals]
         if self.specified_variable != 'T':
             self.T = top.T = bottom.T = x[N_chemicals]
