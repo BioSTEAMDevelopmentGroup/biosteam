@@ -1551,6 +1551,8 @@ class System:
                 if hasattr(i, 'stages'):
                     for j in i.stages:
                         j._system = j._recycle_system = self
+                elif hasattr(i, 'stage'):
+                    i.stage._system = i.stage._recycle_system = self
         else:
             for i in self.units: 
                 i._system = self
@@ -1559,12 +1561,17 @@ class System:
                     for j in i.stages:
                         j._system = self
                         j._recycle_system = None
+                elif hasattr(i, 'stage'):
+                    i.stage._system = self
+                    i.stage._recycle_system = None
             for sys in self.subsystems: 
                 if sys.recycle: 
                     for i in sys.units: 
                         i._recycle_system = sys
                         if hasattr(i, 'stages'):
                             for j in i.stages: j._recycle_system = sys
+                        elif hasattr(i, 'stage'):
+                            i.stage._recycle_system = sys
 
     @ignore_docking_warnings
     def interface_property_packages(self):
@@ -2107,7 +2114,12 @@ class System:
         except:
             self._stages = stages = []
             for i in self.units:
-                stages.extend(getattr(i, 'stages', [i]))
+                if hasattr(i, 'stages'):
+                    stages.extend(i.stages)
+                elif hasattr(i, 'stage'):
+                    stages.append(i.stage)
+                else:
+                    stages.append(i)
             return stages
 
     @property

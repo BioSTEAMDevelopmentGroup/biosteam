@@ -1122,7 +1122,7 @@ def jacobian_blocks(jacobian_data, N_stages, N_chemicals, N_variables):
     return A_blocks, B_blocks, C_blocks
 
 
-# %% Single phase, only partially supported in BioSTEAM (no active tests)
+# %% Single phase stage
 
 class SinglePhaseStage(Unit):
     _N_ins = 2
@@ -1442,7 +1442,7 @@ class ReactivePhaseStage(bst.Unit): # Does not include VLE
             return None
 
 
-# %% Two phases (fully supported in BioSTEAM)
+# %% Equilibrium stage
 
 class StageEquilibrium(Unit):
     _N_ins = 0
@@ -1515,6 +1515,8 @@ class StageEquilibrium(Unit):
         self.mixed_outlet = tmo.MultiStream.from_streams(
             [top_phase, bottom_phase] if top_phase.ID else [bottom_phase, top_phase]
         )
+        # A copy solves the equilibrium without updating the phases
+        self._dummy_outlet = self.mixed_outlet.copy()
         
         self.specify_variables(**specifications)
     
@@ -1672,17 +1674,6 @@ class StageEquilibrium(Unit):
         present = x > 0
         K[present] *= x_liquid[present] / x[present]
         return K
-    
-    def _get_mixture(self, linked=True):
-        if linked:
-            return self.mixed_outlet
-        else:
-            try:
-                ms = self._unlinked_multistream
-                ms.copy_like(self.mixed_outlet)
-            except:
-                self._unlinked_multistream = ms = self.mixed_outlet.copy()
-            return ms
     
     def _get_arrays(self):
         if self.gamma_y is None:
@@ -1934,7 +1925,6 @@ class StageEquilibrium(Unit):
     
     def _run_decoupled_reaction(self, P=None, relaxation_factor=None):
         # Always assumes liquid phase reaction (for now)
-        top = self.top_phase
         bottom = self.bottom_phase
         f = self.conversion_relaxation_factor if relaxation_factor is None else relaxation_factor
         old = self.conversion
@@ -1946,7 +1936,11 @@ class StageEquilibrium(Unit):
     def _run_lle(self, P=None, update=True, top_chemical=None):
         if top_chemical is None: top_chemical = self.top_chemical
         else: self.top_chemical = top_chemical
-        ms = self._get_mixture(update)
+        if update:
+            ms = self.mixed_outlet
+        else:
+            ms = self._dummy_outlet
+            ms.copy_like(self.mixed_outlet)
         eq = ms.lle
         data = self.partition_data
         if data and 'K' in data:
@@ -2006,7 +2000,11 @@ class StageEquilibrium(Unit):
         return mol[vle.chemicals.indices(self.purity_IDs)].sum() / mol.sum() - getattr(self, var)
     
     def _run_vle(self, P=None, update=True):
-        ms = self._get_mixture(update)
+        if update:
+            ms = self.mixed_outlet
+        else:
+            ms = self._dummy_outlet
+            ms.copy_like(self.mixed_outlet)
         var = self.specified_variable
         if var == 'X' or var == 'Y':
             var = 'f'
@@ -2069,13 +2067,13 @@ class StageEquilibrium(Unit):
     
     def _simulation_error(self):
         cache = self.T, self.B, copy(self.K), copy(self.conversion), copy(self.S), copy(self.gamma_y)
-        um = getattr(self, '_unlinked_multistream', None)
+        um = self._dummy_outlet
         mixed_outlet = self.mixed_outlet
-        if um is not None: self._unlinked_multistream = copy(um)
+        self._dummy_outlet = copy(um)
         self.mixed_outlet = copy(mixed_outlet)
         error = super()._simulation_error()
         self.T, self.B, self.K, self.conversion, self.S, self.gamma_y = cache
-        if um is not None: self._unlinked_multistream = um
+        self._dummy_outlet = um
         self.mixed_outlet = mixed_outlet
         return error
     
@@ -2092,7 +2090,7 @@ class StageEquilibrium(Unit):
         else:
             mixed_feed.mix_from(self.ins)
         # Partition the mixed feed into the top and bottom phases
-        self._get_mixture().copy_like(mixed_feed)
+        self.mixed_outlet.copy_like(mixed_feed)
         if self.phases == ('g', 'l'):
             self._run_vle()
         else:
@@ -2961,16 +2959,15 @@ class MultiStageEquilibrium(Unit):
         * 'Reflux': Ratio of the bottom over the top phase.
         * 'F' or 'Flow': Flow rate of the bottom phase over the feed.
         * 'Y' or 'Top purity': Fraction of chemicals in the top phase 
-          of the stage. The value is the chemical names (one or many) 
-          and the fraction of all of them together; for example, 
-          (('Water', 'Ethanol'), 0.95).
-        * 'X', 'Bottoms purity', or 'Bottom purity': Fraction of chemicals
-          in the bottom phase of the stage; the value is as in 'Y'.
+          of the stage. Define the chemical names (one or many) 
+          and their total fraction; for example, (('Water', 'Ethanol'), 0.95).
+        * 'X' or 'Bottom purity': Fraction of chemicals
+          in the bottom phase of the stage (defined like in 'Y').
         
         Ratios, flow rates and fractions are by weight if 
         `specifications_by_weight` is True (by mol otherwise). Purities are
         only implemented for vapor-liquid equilibrium with the inside-out 
-        and phenomena-based algorithms (with the bubble point decomposition).
+        and phenomena-based algorithms with the bubble point decomposition.
         
     Examples
     --------
@@ -3153,13 +3150,11 @@ class MultiStageEquilibrium(Unit):
     stages. Together, the stages do not react more than what is fed. All of 
     these extents are multiplied by the fraction of the reaction rate where 
     homotopy continuation starts, so the first guess is that of no reaction 
-    when it starts at 0. Without 
-    reactions, the mixed feeds are flashed at the stage specifications and 
+    when it starts at 0. Without reactions, the mixed feeds are flashed at the stage specifications and 
     the stages in between are interpolated.
     
     The 'inside out' algorithms have the K-value model of [1]_. With 
-    'inside out rxn', the reaction extents are updated in the outer loop and 
-    the inner loop is solved by Schubert's method, as in [1]_.
+    'inside out rxn', the reaction extents are updated in the outer loop, as in [1]_.
     
     References
     ----------
@@ -3182,7 +3177,7 @@ class MultiStageEquilibrium(Unit):
     homotopy_starting_point_default = 0.01 # Fraction of the reaction rate at the start of homotopy continuation.
     inside_loop_solver = 'hybr'
     #: Decomposition of the inside-out algorithms, which defines their outer 
-    #: loop variables (see `_inside_out_parameters`): 'sum rates' or 
+    #: loop variables (see `_outer_loop_parameters`): 'sum rates' or 
     #: 'bubble point' (always 'bubble point' with two liquid phases).
     inside_vle_decomposition = 'sum rates'
     _inside_conversion_homotopy = None # Homotopy parameter of the last inner loop with composition-dependent conversions.
@@ -3365,7 +3360,7 @@ class MultiStageEquilibrium(Unit):
             vlle=False,
             specifications_by_weight=False,
             homotopy_starting_point=None,
-            outer_loop_parameters=None,
+            outer_loop_formulation=None,
         ):
         if N_stages is None: N_stages = len(stages)
         if phases is None: phases = ('g', 'l')
@@ -3524,19 +3519,19 @@ class MultiStageEquilibrium(Unit):
         
         self.algorithms = self.default_algorithms if algorithms is None else algorithms
         
-        if outer_loop_parameters is None: 
+        if outer_loop_formulation is None: 
             for alg in self.algorithms:
                 if 'inside' in alg: 
-                    outer_loop_parameters = 'model' if 'rxn' in alg else 'state'
+                    outer_loop_formulation = 'model' if 'rxn' in alg else 'state'
                     break
             else:
-                outer_loop_parameters = 'state'
+                outer_loop_formulation = 'state'
         #: Default outer loop parameters which are accellerated for the inside-out algorithms: 
         #: - 'model': the slopes of the inner loop models
         #: - 'state': variables that define the state of the column.
         #: Convergence in slopes does not define the solution; iterations only stop 
         #: when the flow rates, temperatures, and conversions stop changing.
-        self.outer_loop_parameters = outer_loop_parameters
+        self.outer_loop_formulation = outer_loop_formulation
         
         if methods is None:
             self.methods = [self.default_methods[i] for i in self.algorithms]
@@ -3798,12 +3793,12 @@ class MultiStageEquilibrium(Unit):
                         "the 'least_squares' method is only for inside-out "
                         "algorithms with inside_vle_decomposition='bubble point'"
                     )
-                if bounded and self.outer_loop_parameters != 'state':
-                    raise ValueError("the 'least_squares' method is only for outer_loop_parameters='state'")
+                if bounded and self.outer_loop_formulation != 'state':
+                    raise ValueError("the 'least_squares' method is only for outer_loop_formulation='state'")
                 if bounded: options = {**options, 'N_fractions': self.N_stages * self._N_chemicals}
                 if inside_out and 'rxn' in algorithm and not self.stage_reactions:
                     raise ValueError(f'algorithm {algorithm!r} requires stage reactions')
-                if inside_out and self.outer_loop_parameters == 'model':
+                if inside_out and self.outer_loop_formulation == 'model':
                     conditional_solver = self.conditional_solvers[method]
                     def solver(f, x, maxiter, xtol, rtol, args=(), **options):
                         last_iter = self.iter + maxiter
@@ -3924,7 +3919,7 @@ class MultiStageEquilibrium(Unit):
         """
         self._set_point(x)
         if algorithm in self.inside_out_algorithms:
-            return self._inside_out_parameters(algorithm)
+            return self._outer_loop_parameters(algorithm)
         elif algorithm == 'phenomena':
             return self._phenomena_parameters()
         else:
@@ -3939,7 +3934,7 @@ class MultiStageEquilibrium(Unit):
         elif algorithm in self.inside_out_algorithms:
             self._run_inside_out(x0, algorithm)
             self._new_point(verbose=verbose)
-            x1 = self._inside_out_parameters(algorithm)
+            x1 = self._outer_loop_parameters(algorithm)
         elif algorithm == 'phenomena modular':
             self._set_point(x0)
             self._run_phenomena_modular()
@@ -3954,12 +3949,12 @@ class MultiStageEquilibrium(Unit):
     
     # %% Inside-out simulation
     
-    def _inside_out_parameters(self, algorithm):
+    def _outer_loop_parameters(self, algorithm):
         """
         Return the outer loop variables of the inside-out algorithm as a 1d 
         array, at the current flow rates and temperatures. 
         
-        With `outer_loop_parameters` as 'model', they are the slopes of the 
+        With `outer_loop_formulation` as 'model', they are the slopes of the 
         inner loop models: the slopes of log(alpha) with respect to the liquid 
         composition ('inside out lle' and 'inside out lle/rxn'), the slope of 
         the Kb model (B), and the vapor and liquid heat capacities of all 
@@ -3968,7 +3963,7 @@ class MultiStageEquilibrium(Unit):
         properties at the current point (including the conversions, which are 
         relaxed) are kept to compute the intercepts in `_run_inside_out`.
         
-        With `outer_loop_parameters` as 'state', they depend on 
+        With `outer_loop_formulation` as 'state', they depend on 
         the decomposition (the `inside_vle_decomposition` attribute; always
         'bubble point' with two liquid phases):
         
@@ -4089,12 +4084,12 @@ class MultiStageEquilibrium(Unit):
         else:
             raise ValueError(f'invalid inside-out decomposition {decomp!r}')
         reactive = bool(self.stage_reactions)
-        if self.outer_loop_parameters == 'model':
+        if self.outer_loop_formulation == 'model':
             # Conversions are relaxed with respect to the last conversions
             if reactive: self.update_reaction_flows()
             if decomp == 'bubble point' or composition_dependent:
                 (T, x, logalpha, alpha_slope, A, B, hV, CV, hL, CL, conversions, 
-                 conversion_directions, conversion_slopes) = self._inside_models(parameters, algorithm)
+                 conversion_directions, conversion_slopes) = self._inner_loop_parameters(parameters, algorithm)
             # The properties at the current point are kept to compute the 
             # intercepts of the models: T, x, log alpha, ln Kb = A + B / T, hV, hL
             self._inside_point = (T, x, logalpha, A + B / T, hV, hL)
@@ -4104,14 +4099,14 @@ class MultiStageEquilibrium(Unit):
                 variables = [np.column_stack([B, CV, CL]).ravel()]
             if algorithm == 'inside out lle/rxn':
                 variables.append(conversion_slopes[self._reactive_index].ravel())
-        elif self.outer_loop_parameters == 'state':
+        elif self.outer_loop_formulation == 'state':
             variables = [parameters.ravel()]
             if reactive:
                 # Conversions are not relaxed; they are outer loop variables
                 self.update_reaction_flows(0.)
                 variables.append(self._conversion[self._reactive_index].ravel())
         else:
-            raise ValueError(f"invalid outer_loop_parameters {self.outer_loop_parameters!r}; must be 'state' or 'model'")
+            raise ValueError(f"invalid outer_loop_formulation {self.outer_loop_formulation!r}; must be 'state' or 'model'")
         return np.concatenate(variables)
     
     def _invariable_enthalpy_parameters(self, T):
@@ -4141,10 +4136,10 @@ class MultiStageEquilibrium(Unit):
                 ihL_ref[i] = bmixture.H('l', ix[i], Ti, P[i]) - iCL[i] * Ti
         return ihV_ref, iCV, ihL_ref, iCL
     
-    def _inside_models(self, parameters, algorithm):
+    def _inner_loop_parameters(self, parameters, algorithm):
         """
         Return the inner loop models fitted to rigorous properties at the 
-        given state variables of each stage (see `_inside_out_parameters`), 
+        given state variables of each stage (see `_outer_loop_parameters`), 
         for the 'bubble point' decomposition and the composition dependent
         algorithms: T, x_ref, logalpha, alpha_slope, A, B, hV, CV, hL, CL, 
         conversions, conversion_directions, and conversion_slopes.
@@ -4301,7 +4296,7 @@ class MultiStageEquilibrium(Unit):
             A, B = fit_Kb_model(T, y, logKb, logalpha, T1, K_T1, T2, K_T2)
         if not fit_conversions: 
             conversions = conversion_directions = conversion_slopes = None
-        elif self.outer_loop_parameters == 'model':
+        elif self.outer_loop_formulation == 'model':
             # Relaxed conversions change by a fraction of the change in 
             # reaction rate, (1 - conversion_relaxation_factor)
             conversion_slopes *= 1. - StageEquilibrium.conversion_relaxation_factor
@@ -4311,7 +4306,7 @@ class MultiStageEquilibrium(Unit):
     def _run_inside_out(self, x, algorithm):
         """
         Solve the inner loop of the inside-out algorithm at the given outer
-        loop variables (see `_inside_out_parameters`) and set the flow rates 
+        loop variables (see `_outer_loop_parameters`) and set the flow rates 
         and temperatures. All parameters of the inner loop models that are 
         not outer loop variables are fitted here to rigorous properties at 
         the outer loop variables.
@@ -4328,14 +4323,14 @@ class MultiStageEquilibrium(Unit):
             and self._specified_values[0] == 0
         )
         N_specifications = N_stages - full_condenser
-        model = self.outer_loop_parameters == 'model'
+        model = self.outer_loop_formulation == 'model'
         if reactive:
             index = self._reactive_index
             last_conversion = self._conversion[index]
         if model:
             # The outer loop variables are the slopes of the inner loop models. 
             # Their intercepts are such that the models give the properties 
-            # kept at the last iteration (see `_inside_out_parameters`).
+            # kept at the last iteration (see `_outer_loop_parameters`).
             T, x_ref, logalpha, logKb, hV, hL = self._inside_point
             N_slopes = (n if composition_dependent else 0) + 3
             N_parameters = N_stages * N_slopes
@@ -4361,7 +4356,7 @@ class MultiStageEquilibrium(Unit):
             if bubble_point or composition_dependent:
                 # The inner loop models are fitted at the given liquid compositions
                 (T, x_ref, logalpha, alpha_slope, A, B, hV, CV, hL, CL, conversions, 
-                 conversion_directions, conversion_slopes) = self._inside_models(parameters, algorithm)
+                 conversion_directions, conversion_slopes) = self._inner_loop_parameters(parameters, algorithm)
                 alpha_intercept, hV_ref, hL_ref = fit_surrogate_intercepts(
                     T, x_ref, logalpha, alpha_slope, hV, CV, hL, CL
                 )

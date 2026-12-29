@@ -2777,7 +2777,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
             specifications_by_weight=False,
             LHK=None, # For estimating stage efficiency
             homotopy_starting_point=None,
-            outer_loop_parameters=None,
+            outer_loop_formulation=None,
         ):
         if full_condenser: 
             if liquid_side_draws is None:
@@ -2814,7 +2814,7 @@ class MESHDistillation(MultiStageEquilibrium, new_graphics=False):
                       vlle=vlle,
                       specifications_by_weight=specifications_by_weight,
                       homotopy_starting_point=homotopy_starting_point,
-                      outer_loop_parameters=outer_loop_parameters)
+                      outer_loop_formulation=outer_loop_formulation)
         
         self._load_components()
         self._last_args = self._stage_arguments()
