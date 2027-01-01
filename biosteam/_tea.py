@@ -245,10 +245,9 @@ def taxable_and_nontaxable_cashflows(
         payment = solve_payment(loan_principal, interest, years)
         LP[start:start + years] = payment
         LI = np.zeros_like(LP) # Loan interest payed during operation
-        # The slice is needed when the loan is longer than the years of operation.
         LI[start:start + years] = loan_interest_payments(
             loan_principal, interest, payment, years
-        )[:LP.size - start]
+        )
         # Only the interest is tax deductible; the principal is not.
         taxable_cashflow = S - C - D - LI
         nontaxable_cashflow = D + Loan - C_FC - C_WC - (LP - LI)
@@ -346,7 +345,7 @@ class TEA:
     finance_interest : 
         Nominal yearly interest of capital cost financing as a fraction.
     finance_years : 
-        Number of years the loan is paid for.
+        Number of years the loan is paid for. Cannot be longer than the venture years.
     finance_fraction :
         Fraction of capital cost that needs to be financed.
     inflation_rate :
@@ -823,6 +822,12 @@ class TEA:
             raise RuntimeError('depreciation schedule is longer than plant lifetime')
         D[start:start + N_depreciation_years] = TDC * depreciation_array
 
+    def _get_loan_years(self):
+        years = self.finance_years
+        if self.finance_interest and years > self._years:
+            raise RuntimeError('loan is longer than plant lifetime')
+        return years
+
     def get_cashflow_table(self, monetary_units=None):
         """
         Return DataFrame of the cash flow analysis. 
@@ -900,8 +905,8 @@ class TEA:
         C_FC *= inflation_factors
         if self.finance_interest:
             interest = self.finance_interest
-            years = self.finance_years
-            end = min(start + years, LP.size) # The loan may be longer than the years of operation
+            years = self._get_loan_years()
+            end = start + years
             L[:start] = loan = self.finance_fraction * C_FC[:start]
             accumulate_interest_during_construction = self.accumulate_interest_during_construction
             if accumulate_interest_during_construction:
@@ -1017,7 +1022,7 @@ class TEA:
                 self.startup_salesfrac,
                 self._construction_schedule,
                 self.finance_interest,
-                self.finance_years,
+                self._get_loan_years(),
                 self.finance_fraction,
                 start, years,
                 self.lang_factor,

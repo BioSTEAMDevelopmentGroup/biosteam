@@ -402,10 +402,16 @@ def test_tea_loan_with_NREL_cash_flow_table():
     assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
     assert_allclose(table['Loan principal [MM$]'].iloc[12], 0, atol=1e-5)
     
-    # A loan that is longer than the years of operation
-    tea.finance_years = 40
+    # The loan can be as long as the venture years (30 years), but not longer
+    tea.finance_years = 30
     table = tea.get_cashflow_table()
     assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    assert_allclose(table['Loan principal [MM$]'].iloc[-1], 0, atol=1e-5)
+    tea.finance_years = 31
+    with pytest.raises(RuntimeError):
+        tea.NPV
+    with pytest.raises(RuntimeError):
+        tea.get_cashflow_table()
     tea.finance_years = 10
     
     # Without taxes and with an IRR equal to the loan interest, it does not 
