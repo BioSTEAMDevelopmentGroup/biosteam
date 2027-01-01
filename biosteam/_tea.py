@@ -88,8 +88,8 @@ def loan_principal_with_interest(loan, interest):
     principal = 0
     k = 1. + interest
     for i in loan:
-        principal *= k
         principal += i
+        principal *= k
     return principal
 
 @njit(cache=True)
@@ -97,6 +97,15 @@ def solve_payment(loan_principal, interest, years):
     f = 1 + interest
     fn = f ** years
     return loan_principal * interest * fn / (fn - 1)
+
+@njit(cache=True)
+def loan_interest_payments(loan_principal, interest, payment, years):
+    """Return the interest portion of each yearly loan payment."""
+    interest_payments = np.zeros(years)
+    for i in range(years):
+        interest_payments[i] = interest_payment = loan_principal * interest
+        loan_principal += interest_payment - payment
+    return interest_payments
 
 @njit(cache=True)
 def taxable_earnings_with_fowarded_losses(taxable_cashflow): # Forwards losses to later years to reduce future taxes
@@ -228,11 +237,18 @@ def taxable_and_nontaxable_cashflows(
             loan_principal = loan_principal_with_interest(loan, interest)
         else:
             loan_principal = loan.sum()
-        LP[start:start + years] = solve_payment(loan_principal, interest, years)
-        taxable_cashflow = S - C - D - LP
-        nontaxable_cashflow = D + Loan - C_FC - C_WC 
+        payment = solve_payment(loan_principal, interest, years)
+        LP[start:start + years] = payment
+        LI = np.zeros_like(LP) # Loan interest payed during operation
+        LI[start:start + years] = loan_interest_payments(
+            loan_principal, interest, payment, years
+        )[:LP.size - start]
+        # Only the interest is tax deductible; the principal is not.
+        taxable_cashflow = S - C - D - LI
+        nontaxable_cashflow = D + Loan - C_FC - C_WC - (LP - LI)
         if not accumulate_interest_during_construction: 
-            nontaxable_cashflow[:start] -= loan * interest 
+            # Interest is payed each year on the outstanding loan.
+            nontaxable_cashflow[:start] -= loan.cumsum() * interest 
     else:
         taxable_cashflow = S - C - D
         nontaxable_cashflow = D - C_FC - C_WC
@@ -282,8 +298,8 @@ class TEA:
     _fill_tax_and_incentives(incentives, taxable_cashflow, nontaxable_cashflow, tax)
         Should take two empty 1d arrays and fill them with incentive and tax cash flows.
         Additional parameters include taxable_cashflow (sales - costs - 
-        depreciation - payments), and nontaxable_cashflow (depreciation - capital 
-        cost - working capital).
+        depreciation - loan interest), and nontaxable_cashflow (depreciation + 
+        loan - capital cost - working capital - loan principal payments).
     
     Parameters
     ----------
@@ -900,9 +916,12 @@ class TEA:
                         li = (loan_principal + L[i]) * interest 
                     LI[i] = li
                     LPl[i] = loan_principal = loan_principal - LP[i] + li + L[i]
-                LI[:start] = L[:start] * interest # Interest still needs to be payed
-            taxable_cashflow = S - C - D - LP
-            nontaxable_cashflow = D + L - C_FC - C_WC
+                LI[:start] = LPl[:start] * interest # Interest on the outstanding loan still needs to be payed
+            # Only the interest payed during operation is tax deductible; the principal is not.
+            deductible_interest = LI.copy()
+            deductible_interest[:start] = 0.
+            taxable_cashflow = S - C - D - deductible_interest
+            nontaxable_cashflow = D + L - C_FC - C_WC - (LP - deductible_interest)
             if not accumulate_interest_during_construction:
                 nontaxable_cashflow[:start] -= LI[:start] # Subtract the interest during construction from NPV
         else:
