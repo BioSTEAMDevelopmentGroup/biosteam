@@ -83,14 +83,14 @@ def test_cashflow_consistency():
     sys.simulate()
     tea = create_cellulosic_ethanol_tea(sys, OSBL_units=[osbl])
     table = tea.get_cashflow_table()
-    assert_allclose(tea.NPV, 48964863.88462368)
+    assert_allclose(tea.NPV, 10121472.331842117)
     assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1]*1e6)
     tea.IRR = tea.solve_IRR()
     assert_allclose(tea.NPV, 0, atol=100)
-    assert_allclose(tea.IRR, 0.12196475238550361)
+    assert_allclose(tea.IRR, 0.1044736586990046)
     tea.IRR = 0.10
     ethanol.price = tea.solve_price(ethanol)
-    assert_allclose(ethanol.price, 0.6837971746118124)
+    assert_allclose(ethanol.price, 0.7117023121003216)
     assert_allclose(tea.NPV, 0, atol=100)
 
 def test_tea_startup_months():   
@@ -270,64 +270,64 @@ def test_tea():
         -1.67328   ,  1.        , -1.67328   , -1.67328   ],
        [ 0.        ,  0.        ,  0.        ,  0.480144  ,  0.        ,
          0.16128   ,  0.30044345,  1.87683655,  1.68      ,  2.5       ,
-         0.01221789,  0.        ,  0.03941255,  0.        ,  0.02719466,
-         0.50733866,  0.90909091,  0.46121696, -1.21206304],
+         0.05535856,  0.        ,  0.178576  ,  0.        ,  0.12321744,
+         0.46419799,  0.90909091,  0.42199817, -1.25128183],
        [ 0.        ,  0.        ,  0.        ,  0.822864  ,  0.        ,
          0.15014692,  0.30044345,  1.72654003,  1.68      ,  2.5       ,
-         0.        ,  0.        ,  0.        ,  0.        , -0.30330745,
-         0.51955655,  0.82644628,  0.42938558, -0.78267746],
+         0.        ,  0.        ,  0.        ,  0.        , -0.15301092,
+         0.51955655,  0.82644628,  0.42938558, -0.82189625],
        [ 0.        ,  0.        ,  0.        ,  0.587664  ,  0.        ,
          0.1381232 ,  0.30044345,  1.56421978,  1.68      ,  2.5       ,
-         0.        ,  0.        ,  0.        , -0.30330745, -0.06810745,
-         0.51955655,  0.7513148 ,  0.39035053, -0.39232693],
+         0.        ,  0.        ,  0.        , -0.15301092,  0.0942128,
+         0.51955655,  0.7513148 ,  0.39035053, -0.43154572],
        [ 0.        ,  0.        ,  0.        ,  0.419664  ,  0.        ,
          0.12513758,  0.30044345,  1.38891391,  1.68      ,  2.5       ,
-         0.        ,  0.        ,  0.        , -0.3714149 ,  0.09989255,
-         0.51955655,  0.68301346,  0.35486412, -0.03746282],
+         0.06708409,  0.        ,  0.21640029, -0.05879813,  0.20811433,
+         0.45247246,  0.68301346,  0.30904478, -0.12250094],
        [ 0.        ,  0.        ,  0.        ,  0.300048  ,  0.        ,
          0.11111311,  0.30044345,  1.19958358,  1.68      ,  2.5       ,
-         0.        ,  0.        ,  0.        , -0.27152235,  0.21950855,
-         0.51955655,  0.62092132,  0.32260374,  0.28514093],
+         0.12674005,  0.        ,  0.40883889,  0.        ,  0.28209883,
+         0.3928165 ,  0.62092132,  0.24390814,  0.1214072],
        [ 0.        ,  0.        ,  0.        ,  0.299712  ,  0.        ,
          0.09596669,  0.30044345,  0.99510681,  1.68      ,  2.5       ,
-         0.05202753,  0.        ,  0.16783075, -0.0520138 ,  0.16781702,
-         0.46752902,  0.56447393,  0.26390794,  0.54904887],
+         0.13153961,  0.        ,  0.42432131,  0.        ,  0.29278171,
+         0.38801694,  0.56447393,  0.21902545,  0.34043265],
        [ 0.        ,  0.        ,  0.        ,  0.300048  ,  0.        ,
          0.07960854,  0.30044345,  0.77427191,  1.68      ,  2.5       ,
-         0.06804765,  0.        ,  0.21950855,  0.        ,  0.1514609 ,
-         0.4515089 ,  0.51315812,  0.23169546,  0.78074432],
+         0.13650647,  0.        ,  0.44034346,  0.        ,  0.30383698,
+         0.38305008,  0.51315812,  0.19656526,  0.5369979],
        [ 0.        ,  0.        ,  0.        ,  0.149856  ,  0.        ,
          0.06194175,  0.30044345,  0.53577021,  1.68      ,  2.5       ,
-         0.11460717,  0.        ,  0.36970055,  0.        ,  0.25509338,
-         0.40494938,  0.46650738,  0.18891187,  0.9696562 ],
+         0.1885427 ,  0.        ,  0.60820225,  0.        ,  0.41965955,
+         0.33101385,  0.46650738,  0.15442041,  0.69141831],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.04286162,  0.30044345,  0.27818838,  1.68      ,  2.5       ,
-         0.16106253,  0.        ,  0.51955655,  0.        ,  0.35849402,
-         0.35849402,  0.42409762,  0.15203646,  1.12169266],
+         0.2409129 ,  0.        ,  0.77713838,  0.        ,  0.53622548,
+         0.27864365,  0.42409762,  0.11817211,  0.80959042],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.02225507,  0.30044345,  0.        ,  1.68      ,  2.5       ,
-         0.16106253,  0.        ,  0.51955655,  0.        ,  0.35849402,
-         0.35849402,  0.38554329,  0.13821496,  1.25990762],
+         0.24730093,  0.        ,  0.79774493,  0.        ,  0.550444,
+         0.27225562,  0.38554329,  0.10496633,  0.91455675],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.        ,  0.        ,  0.        ,  1.68      ,  2.5       ,
          0.2542    ,  0.        ,  0.82      ,  0.        ,  0.5658    ,
-         0.5658    ,  0.3504939 ,  0.19830945,  1.45821707],
+         0.5658    ,  0.3504939 ,  0.19830945,  1.11286619],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.        ,  0.        ,  0.        ,  1.68      ,  2.5       ,
          0.2542    ,  0.        ,  0.82      ,  0.        ,  0.5658    ,
-         0.5658    ,  0.31863082,  0.18028132,  1.63849839],
+         0.5658    ,  0.31863082,  0.18028132,  1.29314751],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.        ,  0.        ,  0.        ,  1.68      ,  2.5       ,
          0.2542    ,  0.        ,  0.82      ,  0.        ,  0.5658    ,
-         0.5658    ,  0.28966438,  0.16389211,  1.80239049],
+         0.5658    ,  0.28966438,  0.16389211,  1.45703962],
        [ 0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
          0.        ,  0.        ,  0.        ,  1.68      ,  2.5       ,
          0.2542    ,  0.        ,  0.82      ,  0.        ,  0.5658    ,
-         0.5658    ,  0.26333125,  0.14899282,  1.95138332],
+         0.5658    ,  0.26333125,  0.14899282,  1.60603244],
        [ 0.        ,  0.        , -0.168     ,  0.        ,  0.        ,
          0.        ,  0.        ,  0.        ,  1.68      ,  2.5       ,
          0.2542    ,  0.        ,  0.82      ,  0.        ,  0.5658    ,
-         0.7338    ,  0.23939205,  0.17566589,  2.1270492 ]])
+         0.7338    ,  0.23939205,  0.17566589,  1.78169833]])
     
     assert_allclose(table.values, data, atol=1e-4)
     assert_allclose(tea.NPV, table.iloc[-1,-1]*1e6, atol=1e-4)
@@ -336,6 +336,91 @@ def test_tea():
         table['Loan interest payment [MM$]'].iloc[1:].sum() + # payment during construction (year 0) is equity/cash
             table['Loan principal [MM$]'].iloc[0])
     assert_allclose(total_interest_payment1, total_interest_payment2, atol=1e-4)
+
+def test_tea_loan_with_NREL_cash_flow_table():
+    # Inputs and expected values are from the cash flow table (DCFROR worksheet) 
+    # in Humbird et al. 2011, NREL/TP-5100-47764, page 104. 
+    bst.F.set_flowsheet('tea_loan_NREL')
+    bst.settings.set_thermo(['Water'], cache=True)
+    FCI = 400613464.
+    sales = 137991181.
+    FOC = 10655826.
+    VOC = 82550916. - FOC
+    startup_operating_cost = 75698586.
+    MACRS = bst.TEA.depreciation_schedules
+    depreciation = np.zeros(21)
+    depreciation[:8] = 47822041 / 0.1429 * MACRS['MACRS', 7] # General plant
+    depreciation += 2473484 / 0.0375 * MACRS['MACRS', 20] # Steam plant
+    operating_hours = 8410.
+    
+    class Plant(bst.Unit):
+        _F_BM_default = {'Plant': 1.}
+        def _cost(self):
+            self.baseline_purchase_costs['Plant'] = FCI
+    
+    class TEA(bst.TEA):
+        def _FOC(self, FCI): return FOC
+    
+    feed = bst.Stream('feed', Water=1000, units='kg/hr', price=VOC / operating_hours / 1000)
+    product = bst.Stream('product', price=sales / operating_hours / 1000)
+    sys = bst.System('sys', path=[Plant('U1', feed, product)])
+    sys.simulate()
+    tea = TEA(
+        sys, IRR=0.1, duration=(2007, 2037), depreciation=depreciation / FCI,
+        income_tax=0.35, operating_days=operating_hours / 24, lang_factor=None,
+        construction_schedule=(0.08, 0.6, 0.32), startup_months=3,
+        startup_FOCfrac=1, startup_salesfrac=0.5, 
+        startup_VOCfrac=1 - 4 * (VOC + FOC - startup_operating_cost) / VOC,
+        WC_over_FCI=0.05, finance_interest=0.08, finance_years=10, 
+        finance_fraction=0.6,
+    )
+    table = tea.get_cashflow_table()
+    
+    # Interest during construction is payed on the outstanding loan
+    assert_allclose(
+        table['Loan interest payment [MM$]'].iloc[:6],
+        [1.538356, 13.076023, 19.229446, 19.229446, 17.902047, 16.468457],
+        atol=1e-5,
+    )
+    
+    # Net revenue = sales - operating cost - loan interest - depreciation
+    net_revenue = table['Net earnings [MM$]'] + table['Tax [MM$]']
+    assert_allclose(
+        net_revenue.iloc[:8],
+        [0, 0, 0, -24.481274, -49.180142, -23.963278, -5.352508, 8.539364],
+        atol=1e-5,
+    )
+    
+    # The NPV property and the table must be consistent
+    assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    
+    # The loan is fully payed after the last payment (10 years), whether the 
+    # interest during construction is payed each year or accumulated
+    assert_allclose(table['Loan principal [MM$]'].iloc[12], 0, atol=1e-5)
+    tea.accumulate_interest_during_construction = True
+    table = tea.get_cashflow_table()
+    assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    assert_allclose(table['Loan principal [MM$]'].iloc[12], 0, atol=1e-5)
+    
+    # The loan can be as long as the venture years (30 years), but not longer
+    tea.finance_years = 30
+    table = tea.get_cashflow_table()
+    assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    assert_allclose(table['Loan principal [MM$]'].iloc[-1], 0, atol=1e-5)
+    tea.finance_years = 31
+    with pytest.raises(RuntimeError):
+        tea.NPV
+    with pytest.raises(RuntimeError):
+        tea.get_cashflow_table()
+    tea.finance_years = 10
+    
+    # Without taxes and with an IRR equal to the loan interest, it does not 
+    # matter when the interest during construction is payed
+    tea.income_tax = 0.
+    tea.IRR = tea.finance_interest
+    NPV = tea.NPV
+    tea.accumulate_interest_during_construction = False
+    assert_allclose(tea.NPV, NPV, atol=1e-2)
 
 def test_tea_with_inflation():
     cost = bst.decorators.cost
@@ -470,6 +555,7 @@ if __name__ == '__main__':
     test_depreciation_schedule()
     test_cashflow_consistency()
     test_tea()
+    test_tea_loan_with_NREL_cash_flow_table()
     test_tea_with_inflation()
     test_tea_startup_months()
     test_add_replacement_cost()
