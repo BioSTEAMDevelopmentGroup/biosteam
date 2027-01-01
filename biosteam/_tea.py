@@ -100,7 +100,12 @@ def solve_payment(loan_principal, interest, years):
 
 @njit(cache=True)
 def loan_interest_payments(loan_principal, interest, payment, years):
-    """Return the interest portion of each yearly loan payment."""
+    """
+    Return the interest portion of each yearly loan payment. Payments start 
+    after construction, so `loan_principal` is the balance at the end of 
+    construction (including any interest accumulated until then). Interest 
+    payed during construction is subtracted separately.
+    """
     interest_payments = np.zeros(years)
     for i in range(years):
         interest_payments[i] = interest_payment = loan_principal * interest
@@ -240,6 +245,7 @@ def taxable_and_nontaxable_cashflows(
         payment = solve_payment(loan_principal, interest, years)
         LP[start:start + years] = payment
         LI = np.zeros_like(LP) # Loan interest payed during operation
+        # The slice is needed when the loan is longer than the years of operation.
         LI[start:start + years] = loan_interest_payments(
             loan_principal, interest, payment, years
         )[:LP.size - start]
@@ -895,7 +901,7 @@ class TEA:
         if self.finance_interest:
             interest = self.finance_interest
             years = self.finance_years
-            end = start + years
+            end = min(start + years, LP.size) # The loan may be longer than the years of operation
             L[:start] = loan = self.finance_fraction * C_FC[:start]
             accumulate_interest_during_construction = self.accumulate_interest_during_construction
             if accumulate_interest_during_construction:

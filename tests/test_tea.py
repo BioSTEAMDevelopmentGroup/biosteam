@@ -393,12 +393,20 @@ def test_tea_loan_with_NREL_cash_flow_table():
     
     # The NPV property and the table must be consistent
     assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    
+    # The loan is fully payed after the last payment (10 years), whether the 
+    # interest during construction is payed each year or accumulated
+    assert_allclose(table['Loan principal [MM$]'].iloc[12], 0, atol=1e-5)
     tea.accumulate_interest_during_construction = True
     table = tea.get_cashflow_table()
     assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
-    
-    # The loan is fully payed after the last payment (10 years)
     assert_allclose(table['Loan principal [MM$]'].iloc[12], 0, atol=1e-5)
+    
+    # A loan that is longer than the years of operation
+    tea.finance_years = 40
+    table = tea.get_cashflow_table()
+    assert_allclose(tea.NPV, table['Cumulative NPV [MM$]'].iloc[-1] * 1e6, atol=1e-2)
+    tea.finance_years = 10
     
     # Without taxes and with an IRR equal to the loan interest, it does not 
     # matter when the interest during construction is payed
