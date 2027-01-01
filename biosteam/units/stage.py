@@ -1585,6 +1585,14 @@ class StageEquilibrium(Unit):
     
     # %% Variables and specifications
     
+    @property
+    def V(self):
+        B = self.B
+        return 1 if B == np.inf else B / (1 + B)
+    @V.setter
+    def V(self, V):
+        self.B = np.inf if V == 1 else V / (1 - V)
+    
     def specify_variables(self, *, wt=None, **specifications):
         self.Q = self.B = self.T = self.F = self.P = None
         self.X = self.Y = self.purity_IDs = None
@@ -1631,6 +1639,10 @@ class StageEquilibrium(Unit):
             elif name in ('P', 'Pressure'):
                 self.P = value
                 P_specified = True
+            elif name in ('V', 'Vapor fraction'):
+                self.V = value
+                value = self.B
+                specified_variable = 'B'
             else:
                 raise RuntimeError(f"specification '{name}' not implemented for stage")
         N_specs = len(specifications)
