@@ -99,20 +99,6 @@ def solve_payment(loan_principal, interest, years):
     return loan_principal * interest * fn / (fn - 1)
 
 @njit(cache=True)
-def loan_interest_payments(loan_principal, interest, payment, years):
-    """
-    Return the interest portion of each yearly loan payment. Payments start 
-    after construction, so `loan_principal` is the balance at the end of 
-    construction (including any interest accumulated until then). Interest 
-    payed during construction is subtracted separately.
-    """
-    interest_payments = np.zeros(years)
-    for i in range(years):
-        interest_payments[i] = interest_payment = loan_principal * interest
-        loan_principal += interest_payment - payment
-    return interest_payments
-
-@njit(cache=True)
 def taxable_earnings_with_fowarded_losses(taxable_cashflow): # Forwards losses to later years to reduce future taxes
     taxed_earnings = taxable_cashflow.copy()
     for i in range(taxed_earnings.size - 1):
@@ -191,9 +177,9 @@ def fill_taxable_and_nontaxable_cashflows_without_loans(
     C_WC[start-1] = WC
     C_WC[-1] = -WC
 
+@njit(cache=True)
 def taxable_and_nontaxable_cashflows(
-        unit_capital_costs,
-        D, C, S, C_FC, C_WC, Loan, LP,
+        D, C, S, C_FC, C_WC, Loan, LP, LI,
         FCI, WC, TDC, VOC, FOC, sales,
         startup_time,
         startup_VOCfrac,
@@ -213,6 +199,7 @@ def taxable_and_nontaxable_cashflows(
     # C_WC: Working capital
     # Loan: Money gained from loan
     # LP: Loan payment
+    # LI: Loan interest
     # D: Depreciation
     # C: Annual operating cost (excluding depreciation)
     # S: Sales
@@ -225,10 +212,8 @@ def taxable_and_nontaxable_cashflows(
         construction_schedule,
         start,
     )
-    for i in unit_capital_costs:
-        add_all_replacement_costs_to_cashflow_array(i, C_FC, years, start, lang_factor)
     
-    # Multiply for inflation factors, if inflation None the factors are 1.
+    # Multiply for inflation factors, if inflation is None, the factors are 1.
     C *= inflation_factors
     S *= inflation_factors
     C_FC *= inflation_factors
@@ -244,10 +229,12 @@ def taxable_and_nontaxable_cashflows(
             loan_principal = loan.sum()
         payment = solve_payment(loan_principal, interest, years)
         LP[start:start + years] = payment
-        LI = np.zeros_like(LP) # Loan interest payed during operation
-        LI[start:start + years] = loan_interest_payments(
-            loan_principal, interest, payment, years
-        )
+        
+        # Payments start after construction.
+        for i in range(start, start + years):
+            LI[i] = interest_payment = loan_principal * interest
+            loan_principal += interest_payment - payment
+        
         # Only the interest is tax deductible; the principal is not.
         taxable_cashflow = S - C - D - LI
         nontaxable_cashflow = D + Loan - C_FC - C_WC - (LP - LI)
@@ -798,6 +785,10 @@ class TEA:
         return IRR_nominal(self.IRR, self.inflation_rate)
 
     def _get_duration_array(self):
+        # This code is only run once in any given cashflow analysis (e.g., solve_IRR, solve_price). 
+        # To optimize speed, all sanity checks happen here.
+        if self.finance_years > self._years:
+            raise RuntimeError('loan financing cannot be longer than plant lifetime')
         return np.arange(-self._start+1, self._years+1, dtype=float)
 
     def _get_inflation_factors(self):
@@ -821,12 +812,6 @@ class TEA:
         if N_depreciation_years > years:
             raise RuntimeError('depreciation schedule is longer than plant lifetime')
         D[start:start + N_depreciation_years] = TDC * depreciation_array
-
-    def _get_loan_years(self):
-        years = self.finance_years
-        if self.finance_interest and years > self._years:
-            raise RuntimeError('loan is longer than plant lifetime')
-        return years
 
     def get_cashflow_table(self, monetary_units=None):
         """
@@ -905,7 +890,7 @@ class TEA:
         C_FC *= inflation_factors
         if self.finance_interest:
             interest = self.finance_interest
-            years = self._get_loan_years()
+            years = self.finance_years
             end = start + years
             L[:start] = loan = self.finance_fraction * C_FC[:start]
             accumulate_interest_during_construction = self.accumulate_interest_during_construction
@@ -994,6 +979,7 @@ class TEA:
         # C_WC: Working capital
         # Loan: Money gained from loan
         # LP: Loan payment
+        # LI: Loan interest
         # D: Depreciation
         # C: Annual operating cost (excluding depreciation)
         # S: Sales
@@ -1007,14 +993,16 @@ class TEA:
         TDC_nom = (TDC0 * self.construction_schedule * inflation_factors[:start]).sum()
         FOC = self._FOC(FCI)
         VOC = self.VOC
-        D, C_FC, C_WC, Loan, LP, C, S = np.zeros((7, start + years))
+        D, C_FC, C_WC, Loan, LP, LI, C, S = np.zeros((8, start + years))
         self._fill_depreciation_array(D, start, years, TDC_nom)
         WC = self.WC_over_FCI * FCI
         system = self.system
+        unit_capital_costs = system.unit_capital_costs.values() if isinstance(system, bst.AgileSystem) else system.cost_units
+        for i in unit_capital_costs:
+            add_all_replacement_costs_to_cashflow_array(i, C_FC, years, start, self.lang_factor)
         return (
             *taxable_and_nontaxable_cashflows(
-                system.unit_capital_costs.values() if isinstance(system, bst.AgileSystem) else system.cost_units,
-                D, C, S, C_FC, C_WC, Loan, LP,
+                D, C, S, C_FC, C_WC, Loan, LP, LI,
                 FCI, WC, TDC0, VOC, FOC, self.sales,
                 self._startup_time,
                 self.startup_VOCfrac,
@@ -1022,7 +1010,7 @@ class TEA:
                 self.startup_salesfrac,
                 self._construction_schedule,
                 self.finance_interest,
-                self._get_loan_years(),
+                self.finance_years,
                 self.finance_fraction,
                 start, years,
                 self.lang_factor,
