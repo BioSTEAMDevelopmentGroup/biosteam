@@ -1013,7 +1013,7 @@ class TEA:
         system = self.system
         return (
             *taxable_and_nontaxable_cashflows(
-                system.unit_capital_costs if isinstance(system, bst.AgileSystem) else system.cost_units,
+                system.unit_capital_costs.values() if isinstance(system, bst.AgileSystem) else system.cost_units,
                 D, C, S, C_FC, C_WC, Loan, LP,
                 FCI, WC, TDC0, VOC, FOC, self.sales,
                 self._startup_time,

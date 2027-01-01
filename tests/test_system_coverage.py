@@ -940,6 +940,44 @@ def test_multiple_agile_systems():
     assert set(agile.cost_units) == {H1, H2}
     assert agile.installed_equipment_cost > 0
 
+def test_agile_system_capital_costs():
+    # Capital costs are given by the largest design, not the last mode
+    bst.F.set_flowsheet('agile_system_capital_costs')
+    bst.settings.set_thermo(['Water'], cache=True)
+
+    class Machine(bst.Unit):
+        _F_BM_default = {'Machine': 1.}
+        _default_equipment_lifetime = {'Machine': 5}
+        def _cost(self):
+            self.baseline_purchase_costs['Machine'] = 100. * self.F_mass_in
+
+    class AgileTEA(bst.TEA):
+        def _FOC(self, FCI): return 0.
+
+    feed = bst.Stream('feed', price=0.1)
+    product = bst.Stream('product', price=0.2)
+    sys = bst.System('sys', [Machine('U1', feed, product)])
+    agile = bst.AgileSystem()
+
+    @agile.operation_parameter
+    def set_feed_flow(flow):
+        feed.imass['Water'] = flow
+
+    agile.operation_mode(sys, operating_hours=4000, flow=1000.)
+    agile.operation_mode(sys, operating_hours=4000, flow=200.)
+    agile.simulate()
+    assert_allclose(agile.purchase_cost, 1e5)
+    assert_allclose(agile.installed_equipment_cost, 1e5)
+    tea = AgileTEA(
+        agile, IRR=0.1, duration=(2020, 2040), depreciation='SL10',
+        income_tax=0.21, operating_days=8000/24, lang_factor=None,
+        construction_schedule=(1.,), startup_months=0, startup_FOCfrac=1,
+        startup_VOCfrac=1, startup_salesfrac=1, WC_over_FCI=0,
+        finance_interest=0, finance_years=0, finance_fraction=0,
+    )
+    table = tea.get_cashflow_table()
+    assert_allclose(tea.NPV, 1e6 * table['Cumulative NPV [MM$]'].iloc[-1])
+
 if __name__ == '__main__':
     test_recycle_convergence_methods()
     test_recycle_maxiter()
@@ -970,3 +1008,4 @@ if __name__ == '__main__':
     test_phenomena_based_recycle()
     test_system_parameters_and_misc()
     test_multiple_agile_systems()
+    test_agile_system_capital_costs()
